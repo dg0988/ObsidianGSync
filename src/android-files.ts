@@ -9,6 +9,20 @@ export interface StagedFile {
   dispose(): Promise<void>;
 }
 
+/** Largest file staged in one write once appending has proven unreliable on this device. */
+export const WHOLE_FILE_LIMIT_BYTES = 64 * 1024 * 1024;
+/** Set for the rest of the session once appendBinary has produced a wrong file size. */
+let appendUnreliable = false;
+/** For tests. */
+export const resetAppendCheck = () => { appendUnreliable = false; };
+
+/** appendBinary finished but the staged file has the wrong size (GitHub issue #5). */
+export class AppendMismatchError extends Error {
+  constructor(readonly expected: number, readonly actual: number | undefined, readonly chunk: number, readonly chunkBytes: number) {
+    super(`Incomplete staged file: expected ${expected} bytes after chunk ${chunk} (${chunkBytes} bytes), device reports ${actual ?? 'no file'}`);
+  }
+}
+
 /** Only public adapter APIs. Staging files stay under the excluded config directory. */
 export class AndroidFiles {
   private root: string;
@@ -54,19 +68,67 @@ export class AndroidFiles {
       await right.return?.(undefined);
     }
   }
-  async stage(chunks: BinarySource): Promise<StagedFile> {
+  /**
+   * Download into a private staging file. Normally each chunk is appended as it arrives, so
+   * memory use stays at one chunk. Some Android devices report a wrong size after appendBinary
+   * (GitHub issue #5); when that happens and `again` can restart the download, GSync switches to
+   * writing whole files (up to WHOLE_FILE_LIMIT_BYTES) for the rest of the session.
+   */
+  async stage(chunks: BinarySource, again?: () => BinarySource): Promise<StagedFile> {
+    if (!appendUnreliable) {
+      try {
+        return await this.stageWith(chunks, false);
+      } catch (e) {
+        if (!(e instanceof AppendMismatchError) || !again) throw e;
+        appendUnreliable = true;
+        console.warn(`GSync: ${e.message}. Switching to whole-file writes on this device.`);
+        chunks = again();
+      }
+    }
+    return this.stageWith(chunks, true);
+  }
+  /** stat() can lag behind a write on some devices: re-check briefly before calling it a mismatch. */
+  private async settledSize(path: string, expected: number): Promise<number | undefined> {
+    let size: number | undefined;
+    for (let attempt = 0; ; attempt++) {
+      size = (await this.adapter.stat(path))?.size;
+      if (size === expected || attempt === 5) return size;
+      await new Promise(r => window.setTimeout(r, 40 * 2 ** attempt));
+    }
+  }
+  private async stageWith(chunks: BinarySource, whole: boolean): Promise<StagedFile> {
     const dir = `${this.root}/transfer-${crypto.randomUUID()}`;
     await this.mkdir(dir);
     const path = `${dir}/data`, backup = `${dir}/original`, journal = `${dir}/journal.json`;
     try {
-      let size = 0;
-      await this.adapter.writeBinary(path, new ArrayBuffer(0));
-      for await (const chunk of chunks) {
-        if (chunk.byteLength > MAX_TRANSFER_CHUNK_BYTES) throw new Error('Oversized download chunk');
-        await this.adapter.appendBinary(path, chunk);
-        size += chunk.byteLength;
+      let size = 0, count = 0;
+      if (whole) {
+        // One write per file: costs memory, so only for files up to WHOLE_FILE_LIMIT_BYTES.
+        const parts: ArrayBuffer[] = [];
+        for await (const chunk of chunks) {
+          if (chunk.byteLength > MAX_TRANSFER_CHUNK_BYTES) throw new Error('Oversized download chunk');
+          size += chunk.byteLength;
+          if (size > WHOLE_FILE_LIMIT_BYTES) throw new Error(`File is larger than ${WHOLE_FILE_LIMIT_BYTES / 1048576} MiB, ` +
+            'the most this device can sync because its storage reports wrong sizes for appended files (see GSync issue #5)');
+          parts.push(chunk);
+        }
+        const data = new Uint8Array(size);
+        let offset = 0;
+        for (const part of parts.splice(0)) { data.set(new Uint8Array(part), offset); offset += part.byteLength; }
+        await this.adapter.writeBinary(path, data.buffer);
+        const actual = await this.settledSize(path, size);
+        if (actual !== size) throw new Error(`Incomplete staged file: wrote ${size} bytes, device reports ${actual ?? 'no file'}`);
+      } else {
+        await this.adapter.writeBinary(path, new ArrayBuffer(0));
+        for await (const chunk of chunks) {
+          if (chunk.byteLength > MAX_TRANSFER_CHUNK_BYTES) throw new Error('Oversized download chunk');
+          await this.adapter.appendBinary(path, chunk);
+          size += chunk.byteLength;
+          count++;
+          const actual = await this.settledSize(path, size);
+          if (actual !== size) throw new AppendMismatchError(size, actual, count, chunk.byteLength);
+        }
       }
-      if ((await this.adapter.stat(path))?.size !== size) throw new Error('Incomplete staged file');
     } catch (e) {
       await this.adapter.rmdir(dir, true).catch(() => undefined);
       throw e;

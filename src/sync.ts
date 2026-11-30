@@ -191,7 +191,7 @@ export async function runSync(
       return writeLocal(path, data);
     }
     const expected = await vault.adapter.stat(path);
-    const staged = await android.stage(downloading(path, remote));
+    const staged = await android.stage(downloading(path, remote), () => downloading(path, remote));
     try {
       hooks.transfer?.({ phase: "install", path });
       await staged.install(path, expected);
@@ -296,7 +296,7 @@ export async function runSync(
       if (equal) { await record(path, r, expected); return; }
     }
     if (android) {
-      const staged = await android.stage(downloading(path, r));
+      const staged = await android.stage(downloading(path, r), () => downloading(path, r));
       try {
         if (equal === undefined) {
           hooks.transfer?.({ phase: "compare", path });

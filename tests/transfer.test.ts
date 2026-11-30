@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DriveClient } from '../src/drive';
+(globalThis as any).window ??= globalThis;
 const chunkSize = 1024 * 1024;
 const remote = { id: 'test', name: 'large.bin', mimeType: 'application/octet-stream', size: String(chunkSize * 2 + 7), md5Checksum: 'test-md5', modifiedTime: 'time', version: '1' };
 const bytes = new Uint8Array(Number(remote.size));
@@ -48,7 +49,7 @@ test('resumable upload recovers a lost acknowledgement without duplicating bytes
  assert.equal(result.id,'test');assert.deepEqual(Buffer.concat(received),Buffer.from(bytes));
 });
 
-import { AndroidFiles } from '../src/android-files';
+import { AndroidFiles, AppendMismatchError, resetAppendCheck } from '../src/android-files';
 class MemoryAdapter {
  files=new Map<string,Uint8Array>(); dirs=new Set<string>(); clock=1; times=new Map<string,number>(); maxAppend=0;
  failRenameTo='';
@@ -458,4 +459,37 @@ test('desktop checksum mismatch still preserves both local and remote versions',
   const conflict=[...f.adapter.files.keys()].find(p=>p.includes('(conflict'))!;
   assert.deepEqual(f.adapter.files.get(conflict),bytes);
  }finally{Platform.isAndroidApp=true;f.restore();}
+});
+
+// GitHub issue #5: some Android devices report the wrong size after appendBinary.
+class OverwritingAdapter extends MemoryAdapter {
+ appends=0;
+ async appendBinary(p:string,b:ArrayBuffer){this.appends++;this.files.set(p,new Uint8Array(b).slice());}
+}
+class LaggingAdapter extends MemoryAdapter {
+ stale=0;
+ async appendBinary(p:string,b:ArrayBuffer){await super.appendBinary(p,b);this.stale=1;}
+ async stat(p:string){const s=await super.stat(p);if(s&&this.stale>0){this.stale--;return {...s,size:s.size-1};}return s;}
+}
+test('append mismatch without a restart fails with expected and actual sizes',async()=>{
+ resetAppendCheck();const adapter=new OverwritingAdapter();const files=new AndroidFiles(adapter as any,'.obsidian');
+ await assert.rejects(()=>files.stage(sourceOf(bytes)),(e:unknown)=>e instanceof AppendMismatchError&&/expected 2097152 bytes after chunk 2 \(1048576 bytes\), device reports 1048576/.test(e.message));
+ assert.equal([...adapter.files.keys()].filter(f=>f.includes('/transfers/')).length,0);
+ resetAppendCheck();
+});
+test('append mismatch falls back to whole-file writes and stays there for the session',async()=>{
+ resetAppendCheck();const adapter=new OverwritingAdapter();const files=new AndroidFiles(adapter as any,'.obsidian');
+ const warn=console.warn;console.warn=()=>undefined;
+ try{
+  const staged=await files.stage(sourceOf(bytes),()=>sourceOf(bytes));
+  assert.ok(Buffer.from(adapter.files.get(staged.path)!).equals(Buffer.from(bytes)));
+  await staged.install('note.bin',null);assert.ok(Buffer.from(adapter.files.get('note.bin')!).equals(Buffer.from(bytes)));
+  const before=adapter.appends;const again=await files.stage(sourceOf(bytes));
+  assert.equal(adapter.appends,before);assert.ok(Buffer.from(adapter.files.get(again.path)!).equals(Buffer.from(bytes)));await again.dispose();
+ }finally{console.warn=warn;resetAppendCheck();}
+});
+test('a stat that briefly lags behind an append is not a mismatch',async()=>{
+ resetAppendCheck();const adapter=new LaggingAdapter();const files=new AndroidFiles(adapter as any,'.obsidian');
+ const staged=await files.stage(sourceOf(bytes));
+ assert.ok(Buffer.from(adapter.files.get(staged.path)!).equals(Buffer.from(bytes)));await staged.dispose();
 });
