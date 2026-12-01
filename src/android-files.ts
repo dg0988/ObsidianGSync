@@ -9,12 +9,47 @@ export interface StagedFile {
   dispose(): Promise<void>;
 }
 
+/** Obsidian's mobile adapter (checked in 1.15) writes data this large as a series of 1 MiB appends. */
+const ADAPTER_SINGLE_WRITE_BYTES = 5 * 1024 * 1024;
+
+interface NativeFilesystem { writeFile(options: { directory: unknown; path: string; data: string }): Promise<unknown> }
+/** The Capacitor Filesystem plugin Obsidian's mobile app registers, if present. */
+function nativeFilesystem(): NativeFilesystem | null {
+  const cap = (window as unknown as { Capacitor?: { Plugins?: Record<string, unknown> } }).Capacitor;
+  const fs = cap?.Plugins?.Filesystem as Partial<NativeFilesystem> | undefined;
+  return fs && typeof fs.writeFile === 'function' ? fs as NativeFilesystem : null;
+}
+
+/** Base64 without building one huge intermediate string of characters. */
+export function toBase64(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  const step = 3 * 16384; // a multiple of 3, so the pieces join into valid base64
+  for (let i = 0; i < bytes.length; i += step) {
+    const slice = bytes.subarray(i, i + step);
+    let binary = '';
+    for (let j = 0; j < slice.length; j += 8192) binary += String.fromCharCode(...slice.subarray(j, j + 8192));
+    parts.push(btoa(binary));
+  }
+  return parts.join('');
+}
+
 /** Largest file staged in one write once appending has proven unreliable on this device. */
 export const WHOLE_FILE_LIMIT_BYTES = 64 * 1024 * 1024;
-/** Set for the rest of the session once appendBinary has produced a wrong file size. */
-let appendUnreliable = false;
+/** Remembered on this device (not in the vault) once appendBinary has produced a wrong file size. */
+const APPEND_UNRELIABLE_KEY = 'gsync:append-unreliable';
+function remembered(): boolean {
+  try { return window.localStorage.getItem(APPEND_UNRELIABLE_KEY) === '1'; } catch { return false; }
+}
+let appendUnreliable = remembered();
+function markAppendUnreliable(): void {
+  appendUnreliable = true;
+  try { window.localStorage.setItem(APPEND_UNRELIABLE_KEY, '1'); } catch { /* memory only */ }
+}
 /** For tests. */
-export const resetAppendCheck = () => { appendUnreliable = false; };
+export const resetAppendCheck = () => {
+  appendUnreliable = false;
+  try { window.localStorage.removeItem(APPEND_UNRELIABLE_KEY); } catch { /* none */ }
+};
 
 /** appendBinary finished but the staged file has the wrong size (GitHub issue #5). */
 export class AppendMismatchError extends Error {
@@ -72,7 +107,7 @@ export class AndroidFiles {
    * Download into a private staging file. Normally each chunk is appended as it arrives, so
    * memory use stays at one chunk. Some Android devices report a wrong size after appendBinary
    * (GitHub issue #5); when that happens and `again` can restart the download, GSync switches to
-   * writing whole files (up to WHOLE_FILE_LIMIT_BYTES) for the rest of the session.
+   * writing whole files (up to WHOLE_FILE_LIMIT_BYTES) on this device from then on.
    */
   async stage(chunks: BinarySource, again?: () => BinarySource): Promise<StagedFile> {
     if (!appendUnreliable) {
@@ -80,7 +115,7 @@ export class AndroidFiles {
         return await this.stageWith(chunks, false);
       } catch (e) {
         if (!(e instanceof AppendMismatchError) || !again) throw e;
-        appendUnreliable = true;
+        markAppendUnreliable();
         console.warn(`GSync: ${e.message}. Switching to whole-file writes on this device.`);
         chunks = again();
       }
@@ -95,6 +130,22 @@ export class AndroidFiles {
       if (size === expected || attempt === 5) return size;
       await new Promise(r => window.setTimeout(r, 40 * 2 ** attempt));
     }
+  }
+  /**
+   * Write a whole file in one native call. Obsidian's mobile adapter turns writeBinary of
+   * ADAPTER_SINGLE_WRITE_BYTES or more into 1 MiB native appends, and on devices where appending
+   * is broken (GitHub issue #5: only the first MiB lands) that loses data. Returns true when the
+   * direct native write was used.
+   */
+  private async writeWhole(path: string, data: Uint8Array<ArrayBuffer>): Promise<boolean> {
+    const internals = this.adapter as unknown as { fs?: { dir?: unknown }; getFullPath?: (p: string) => string };
+    const native = nativeFilesystem();
+    if (data.byteLength >= ADAPTER_SINGLE_WRITE_BYTES && native && internals.fs?.dir !== undefined && typeof internals.getFullPath === 'function') {
+      await native.writeFile({ directory: internals.fs.dir, path: internals.getFullPath(path), data: toBase64(data) });
+      return true;
+    }
+    await this.adapter.writeBinary(path, data.buffer);
+    return false;
   }
   private async stageWith(chunks: BinarySource, whole: boolean): Promise<StagedFile> {
     const dir = `${this.root}/transfer-${crypto.randomUUID()}`;
@@ -115,9 +166,9 @@ export class AndroidFiles {
         const data = new Uint8Array(size);
         let offset = 0;
         for (const part of parts.splice(0)) { data.set(new Uint8Array(part), offset); offset += part.byteLength; }
-        await this.adapter.writeBinary(path, data.buffer);
+        const native = await this.writeWhole(path, data);
         const actual = await this.settledSize(path, size);
-        if (actual !== size) throw new Error(`Incomplete staged file: wrote ${size} bytes, device reports ${actual ?? 'no file'}`);
+        if (actual !== size) throw new Error(`Incomplete staged file: wrote ${size} bytes${native ? ' in one native write' : ''}, device reports ${actual ?? 'no file'}`);
       } else {
         await this.adapter.writeBinary(path, new ArrayBuffer(0));
         for await (const chunk of chunks) {
