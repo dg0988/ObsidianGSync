@@ -166,7 +166,7 @@ export class GSyncSettingTab extends PluginSettingTab {
 
     const main = new Setting(containerEl)
       .setName("Google Drive folder")
-      .setDesc(this.folderDesc('Whole vault. Path under "My Drive", e.g. Obsidian/Notes. Created if it does not exist.', "main", s.remoteFolder))
+      .setDesc(this.folderDesc('Whole vault. Path under "My Drive", e.g. Obsidian/Notes (created if missing), or a folder link / id:<folderId> for a folder shared with you.', "main", s.remoteFolder))
       .addText((t) =>
         t.setValue(s.remoteFolder).onChange(async (v) => {
           const next = cleanPath(v);
