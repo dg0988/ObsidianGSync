@@ -177,6 +177,14 @@ Obsidian/Notes
 
 The path must match the Drive folder's name exactly (same spelling and capitalization). If it doesn't exist, it is created.
 
+**A folder that isn't in My Drive** (shared with you, or under *Computers* from Google Drive for Desktop): open the folder at [drive.google.com](https://drive.google.com) and paste its address into **Google Drive folder**, for example:
+
+```
+https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp
+```
+
+`id:1AbCdEfGhIjKlMnOp` works too. GSync syncs that exact folder and never creates one. A path through a **shortcut** in My Drive also works: GSync follows the shortcut to the real folder instead of making a new one.
+
 Start a sync with any of:
 - **Settings → GSync → Sync now**
 - The ribbon icon (**Sync with Google Drive**)
@@ -193,7 +201,7 @@ Start a sync with any of:
 | OAuth client ID / secret | — | From your Google Cloud **Web application** OAuth client. |
 | Refresh token (manual) | — | Filled in by signing in; or paste one from another device. |
 | Sign-in redirect page | `https://dg0988.github.io/ObsidianGSync/callback.html` | Must exactly match an authorized redirect URI on your OAuth client. |
-| Google Drive folder | `Obsidian/<vault name>` | For the whole vault. Path under *My Drive*. Backslashes are converted to `/`. |
+| Google Drive folder | `Obsidian/<vault name>` | For the whole vault. Path under *My Drive* (backslashes become `/`; shortcuts are followed), or a folder's drive.google.com link or `id:<folder id>`. |
 | More folders | none | Extra vault folders, each with its own Drive folder (see below). |
 | Auto-sync every (minutes) | `10` | `0` disables auto-sync. Only runs while Obsidian is open. |
 | Sync when Obsidian starts | On | Skipped automatically if the previous sync didn't finish. |

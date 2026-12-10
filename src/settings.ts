@@ -181,6 +181,7 @@ export class GSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl).setDesc(
       'Sync a vault folder with a different Drive folder, e.g. vault "Work" with a folder your team shares. ' +
         "The whole-vault folder above leaves these vault folders alone. " +
+        "For a folder shared with you or under Computers, paste its drive.google.com link. " +
         'Folders in Shared Drives ("Shared drives/<drive name>/<folder>") need the GSync Teams add-on.'
     );
     for (const pair of s.pairs) {
