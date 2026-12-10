@@ -282,3 +282,64 @@ test('Shared Drive folders work only when the Teams add-on supplies a resolver',
   assert.equal(await drive.ensureFolderPath('Shared drives/Acme'), 'drive-123');
   assert.deepEqual(asked, ['Acme'], 'resolved once per sync');
 });
+
+// ---- Folder by ID / shortcuts ----------------------------------------------
+
+test('folder IDs and folder links are recognised, plain paths are not', async () => {
+  const { folderIdFromSpec } = await import('../src/drive');
+  assert.equal(folderIdFromSpec('id:1AbCdEfGhIjKlMnOp'), '1AbCdEfGhIjKlMnOp');
+  assert.equal(folderIdFromSpec('https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp?usp=sharing'), '1AbCdEfGhIjKlMnOp');
+  assert.equal(folderIdFromSpec('https:/drive.google.com/drive/u/1/folders/1AbCdEfGhIjKlMnOp'), '1AbCdEfGhIjKlMnOp', 'survives cleanPath');
+  assert.equal(folderIdFromSpec('Obsidian/Notes'), null);
+  assert.equal(folderIdFromSpec('Obsidian/id:notes'), null);
+});
+
+test('a folder given by ID is used directly, following shortcuts, without walking My Drive', async () => {
+  const { DriveClient, FOLDER_MIME, SHORTCUT_MIME } = await import('../src/drive');
+  const items: Record<string, unknown> = {
+    shortcut0001: { id: 'shortcut0001', mimeType: SHORTCUT_MIME, shortcutDetails: { targetId: 'sharedfolder01', targetMimeType: FOLDER_MIME } },
+    sharedfolder01: { id: 'sharedfolder01', mimeType: FOLDER_MIME },
+    notafolder001: { id: 'notafolder001', mimeType: 'text/markdown' },
+    teamfolder001: { id: 'teamfolder001', mimeType: FOLDER_MIME, driveId: 'drive-1' },
+  };
+  const make = () => {
+    const drive = new DriveClient(async () => 'token');
+    const urls: string[] = [];
+    (drive as unknown as { req: (u: string) => Promise<unknown> }).req = async (u: string) => {
+      urls.push(u);
+      assert.ok(u.includes('/files/'), 'no folder listing or creation: ' + u);
+      return { json: items[decodeURIComponent(u.split('/files/')[1].split('?')[0])] };
+    };
+    return { drive, urls };
+  };
+  const { drive, urls } = make();
+  assert.equal(await drive.ensureFolderPath('id:sharedfolder01'), 'sharedfolder01');
+  assert.equal(await drive.ensureFolderPath('id:sharedfolder01'), 'sharedfolder01');
+  assert.equal(urls.length, 1, 'resolved once, then cached');
+  assert.equal(await make().drive.ensureFolderPath('https:/drive.google.com/drive/folders/sharedfolder01'), 'sharedfolder01');
+  assert.equal(await make().drive.ensureFolderPath('id:shortcut0001'), 'sharedfolder01');
+  await assert.rejects(make().drive.ensureFolderPath('id:notafolder001'), /not a folder/);
+  await assert.rejects(make().drive.ensureFolderPath('id:teamfolder001'), /GSync Teams add-on/);
+});
+
+test('a shortcut to a shared folder in a My Drive path resolves to the shared folder', async () => {
+  const { DriveClient, FOLDER_MIME, SHORTCUT_MIME } = await import('../src/drive');
+  const drive = new DriveClient(async () => 'token');
+  const created: string[] = [];
+  (drive as unknown as { req: (u: string, o?: { method?: string }) => Promise<unknown> }).req = async (u, o) => {
+    if (o?.method === 'POST') {
+      created.push(u);
+      return { json: { id: 'new' } };
+    }
+    if (u.includes('/files?')) {
+      const qy = new URL(u).searchParams.get('q') ?? '';
+      if (qy.includes("'root' in parents") && qy.includes("name = 'Obsidian'")) return { json: { files: [{ id: 'obs01', mimeType: FOLDER_MIME }] } };
+      if (qy.includes("'obs01' in parents") && qy.includes("name = 'Team'"))
+        return { json: { files: [{ id: 'sc', mimeType: SHORTCUT_MIME, shortcutDetails: { targetId: 'teamshared', targetMimeType: FOLDER_MIME } }] } };
+      return { json: { files: [] } };
+    }
+    return { json: { id: 'teamshared', mimeType: FOLDER_MIME } };
+  };
+  assert.equal(await drive.ensureFolderPath('Obsidian/Team'), 'teamshared');
+  assert.deepEqual(created, [], 'no duplicate folder is created');
+});

@@ -24,6 +24,14 @@ export interface RemoteTree {
   warnings: string[];
 }
 
+interface ShortcutOrFolder {
+  id: string;
+  mimeType: string;
+  trashed?: boolean;
+  driveId?: string;
+  shortcutDetails?: { targetId?: string; targetMimeType?: string };
+}
+
 interface FileList {
   files: RemoteFile[];
   nextPageToken?: string;
@@ -37,6 +45,20 @@ const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
 
 /** Folder name that marks a path as living in a Shared Drive: "Shared drives/<drive>/<path>". */
 export const SHARED_DRIVES = "shared drives";
+
+export const SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
+
+/**
+ * A Drive folder given by ID instead of path: "id:<folderId>" or a folder URL such as
+ * https://drive.google.com/drive/folders/<folderId>. Returns the ID, or null for a normal path.
+ */
+export function folderIdFromSpec(spec: string): string | null {
+  const s = spec.trim();
+  const m =
+    /^id:\s*([\w-]{10,})$/i.exec(s) ??
+    /drive\.google\.com\/(?:drive\/(?:u\/\d+\/)?folders\/|open\?id=)([\w-]{10,})/i.exec(s);
+  return m ? m[1] : null;
+}
 
 export function isSharedDrivePath(path: string): boolean {
   const first = path.split(/[/\\]/).map((s) => s.trim()).filter(Boolean)[0];
@@ -141,21 +163,46 @@ export class DriveClient {
     return id;
   }
 
-  /** Find (or create) a direct child folder by name. */
+  /**
+   * Find (or create) a direct child folder by name. A shortcut to a folder (how "Shared with me"
+   * folders are added to My Drive) counts as that folder, so the shared folder itself is synced.
+   */
   async ensureChildFolder(parentId: string, name: string): Promise<string> {
     const params = this.listParams(
-      `'${q(parentId)}' in parents and name = '${q(name)}' and mimeType = '${FOLDER_MIME}' and trashed = false`,
-      "files(id)",
+      `'${q(parentId)}' in parents and name = '${q(name)}' and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}') and trashed = false`,
+      "files(id, mimeType, shortcutDetails(targetId, targetMimeType))",
       parentId
     );
     const r = await this.req(`${API}/files?${params.toString()}`);
-    const found = (r.json as FileList).files;
-    if (found.length) {
+    const found = (r.json as { files: ShortcutOrFolder[] }).files;
+    const folder = found.find((f) => f.mimeType === FOLDER_MIME);
+    if (folder) {
       const driveId = this.driveOf.get(parentId);
-      if (driveId) this.driveOf.set(found[0].id, driveId);
-      return found[0].id;
+      if (driveId) this.driveOf.set(folder.id, driveId);
+      return folder.id;
     }
+    const shortcut = found.find((f) => f.shortcutDetails?.targetMimeType === FOLDER_MIME && f.shortcutDetails.targetId);
+    if (shortcut?.shortcutDetails?.targetId) return this.folderById(shortcut.shortcutDetails.targetId);
     return this.createFolder(name, parentId);
+  }
+
+  /**
+   * Check that an ID names a folder the user can see (following a shortcut) and return the
+   * folder's ID. Folders in Shared Drives still need the GSync Teams add-on.
+   */
+  async folderById(id: string): Promise<string> {
+    const fields = "id,mimeType,trashed,driveId,shortcutDetails(targetId,targetMimeType)";
+    let f = (await this.req(`${API}/files/${encodeURIComponent(id)}?fields=${fields}`)).json as ShortcutOrFolder;
+    if (f.mimeType === SHORTCUT_MIME && f.shortcutDetails?.targetId) {
+      f = (await this.req(`${API}/files/${encodeURIComponent(f.shortcutDetails.targetId)}?fields=${fields}`)).json as ShortcutOrFolder;
+    }
+    if (f.mimeType !== FOLDER_MIME) throw new Error(`Drive item ${id} is not a folder.`);
+    if (f.trashed) throw new Error(`Drive folder ${id} is in the trash.`);
+    if (f.driveId) {
+      if (!this.sharedDriveResolver) throw new Error("Folders in Shared Drives need the GSync Teams add-on.");
+      this.driveOf.set(f.id, f.driveId);
+    }
+    return f.id;
   }
 
   /**
@@ -182,6 +229,15 @@ export class DriveClient {
    * "Shared drives/Company/Notes" is inside the Shared Drive named "Company".
    */
   async ensureFolderPath(path: string): Promise<string> {
+    const byId = folderIdFromSpec(path);
+    if (byId) {
+      const key = `id:${byId}`;
+      const hit = this.pathCache.get(key);
+      if (hit) return hit;
+      const id = await this.folderById(byId);
+      this.pathCache.set(key, id);
+      return id;
+    }
     const segments = path.split(/[/\\]/).map((s) => s.trim()).filter(Boolean);
     const key = segments.join("/");
     const cached = this.pathCache.get(key);
