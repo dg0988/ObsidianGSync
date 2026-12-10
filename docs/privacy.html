@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GSync privacy policy</title>
+<style>
+  :root { color-scheme: light dark; --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b70; --accent:#7c3aed; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#1b1b1f; --fg:#f2f2f4; --muted:#a0a0a8; --accent:#a78bfa; } }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--fg); line-height:1.6; }
+  main { max-width: 42rem; margin: 0 auto; padding: 2.5rem 1.25rem 3rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .5rem; } h2 { font-size: 1.15rem; margin: 1.75rem 0 .4rem; }
+  p, li { color: var(--fg); } .muted { color: var(--muted); } a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>GSync privacy policy</h1>
+  <p class="muted">Applies to the GSync plugin for Obsidian and to OAuth clients people create for their own use with it.</p>
+  <h2>What GSync accesses</h2>
+  <p>With your permission, GSync uses the Google Drive API to list, read, create, update and delete files in the Drive folders you choose to sync, so they match the files in your Obsidian vault.</p>
+  <h2>Where your data goes</h2>
+  <ul>
+    <li>Your files travel only between your device and Google Drive.</li>
+    <li>Your Google sign-in tokens are stored only on your device, in Obsidian's plugin data.</li>
+    <li>GSync has no server and collects no analytics, telemetry or personal information. Nothing is sold or shared.</li>
+    <li>During sign-in, the page <code>callback.html</code> on this site hands Google's one-time code back to Obsidian on your device. It stores and sends nothing anywhere else.</li>
+  </ul>
+  <h2>Removing access</h2>
+  <p>Sign out in GSync's settings, uninstall the plugin, or remove the app at <a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>.</p>
+  <h2>Google API Services User Data Policy</h2>
+  <p>GSync's use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+  <h2>Contact</h2>
+  <p>Questions: open an issue at <a href="https://github.com/dg0988/ObsidianGSync/issues">github.com/dg0988/ObsidianGSync/issues</a>. ID Communications LLC, <a href="https://idcomm.tech">idcomm.tech</a>.</p>
+  <p class="muted">Last updated December 10, 2026.</p>
+</main>
+</body>
+</html>

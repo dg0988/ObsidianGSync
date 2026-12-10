@@ -84,16 +84,41 @@ Also disable any other sync plugin that points at the same folder.
 
 ## 1. Create a Google OAuth client (one time)
 
+### Option A: Personal mode (recommended)
+
+Google's **Personal mode** makes a sign-in client that only your own Google account can use. There's no consent screen to fill in, no publishing, no verification, no home page or privacy policy, no "unverified app" warning, and sign-in doesn't expire after 7 days. Each person who uses GSync makes their own.
+
+1. Sign in to Google Cloud with the **same Google account whose Drive you'll sync**, and open the Personal mode page: <https://console.cloud.google.com/auth/overview/personal>
+2. Create a new project (the suggested name is fine).
+3. Application type: **Web application**. Under **Authorized redirect URIs**, add
+   ```
+   https://dg0988.github.io/ObsidianGSync/callback.html
+   ```
+4. Accept the terms and click **Continue**.
+5. Copy the **Client ID** and **Client secret** right away. Google only shows the full secret once (you can also download the JSON).
+6. **APIs & Services → Library**: search **Google Drive API**. If it isn't already enabled, click **Enable**.
+
+Personal mode is a one-time choice for a project. If you already made a project the other way, create a new one for this.
+
+### Option B: External or Internal app
+
+Use this if Personal mode isn't available to you, or you want one client for several Google accounts. It takes more steps than Option A.
+
 1. Go to <https://console.cloud.google.com/> and create a project.
 2. **APIs & Services → Library**: search **Google Drive API** and click **Enable**.
-3. **Google Auth Platform → Get started** (older consoles: *OAuth consent screen*). Fill in only the required fields: an app name and your email. **Leave the app logo, home page, privacy policy and terms of service empty**, and don't add anything on the *Data Access* (scopes) page: GSync asks for Drive access itself when you sign in. Then choose the audience:
+3. **Google Auth Platform → Get started** (older consoles: *OAuth consent screen*). Fill in the app name and your email. **Leave the app logo empty** (a logo makes Google require verification), and don't add anything on the *Data Access* (scopes) page: GSync asks for Drive access itself when you sign in. Then choose the audience:
    - **Google Workspace account** (your company's Google account): choose **Internal**. You're done with this step: no test users, no publishing, no warning screen, and sign-in doesn't expire.
    - **Personal Gmail account**: choose **External**, and add your Google account as a **test user**. Then do step 4.
 4. **External only: publish the app** (Audience → *Publish app* → **In production** → Confirm).
    If you leave it in *Testing*, Google expires your sign-in every 7 days.
-   You do **not** need to submit the app for verification, so you don't need a home page, privacy policy or your own domain. If the console offers *Prepare for verification* or *Submit for verification*, skip it. An unverified app works for up to 100 Google accounts, which is plenty for personal use.
+   Google requires a home page and privacy policy before it lets an External app go into production. On the **Branding** page, use GSync's:
+   - Application home page: `https://dg0988.github.io/ObsidianGSync/`
+   - Application privacy policy link: `https://dg0988.github.io/ObsidianGSync/privacy.html`
+   - Authorized domains: `dg0988.github.io` (Google adds this for the redirect page anyway)
+
+   Save, then publish. You do **not** need to submit the app for verification: skip *Prepare for verification* / *Submit for verification*. An unverified app works for up to 100 Google accounts.
    Because the app is unverified, Google shows a warning when you sign in. Click **Advanced → Go to (app name) (unsafe)**. That's expected for an app you made yourself.
-5. **Credentials → Create credentials → OAuth client ID**:
+5. **Clients → Create client** (older consoles: *Credentials → Create credentials → OAuth client ID*):
    - Application type: **Web application**
    - Authorized redirect URIs: add
      ```
@@ -256,7 +281,8 @@ GSync remembers what each file looked like on both sides at the last sync:
 | Browser doesn't return to Obsidian | Tap **Open Obsidian** on the page. On Android, allow the browser to open Obsidian if asked. |
 | "This sign-in link expired…" | Sign-in must finish within 15 minutes, on the same device where it started. Tap **Sign in with Google** again. |
 | "Access blocked" / `access_denied` | Add your account as a test user on the consent screen, or publish the app. |
-| Publishing asks for a home page, privacy policy or domain | That's Google's verification form, which a personal app doesn't need. Clear those fields and remove any scopes on the *Data Access* page, then publish without submitting for verification. On a Google Workspace account, choose **Internal** instead (see step 1.3). |
+| Publishing asks for a home page or privacy policy | Easiest: make a new project in **Personal mode** (step 1, Option A), which needs no publishing. Or enter GSync's home page and privacy policy URLs on the Branding page (step 1, Option B, step 4). |
+| `client_user_mismatch` | A Personal mode client only works for the Google account that created it. Sign in with that account, or make a client with the account you want to sync. |
 | `invalid_grant`, or sign-in expires every ~7 days | Publish the OAuth app to **In production**, then sign in again. |
 | `Drive API 403` on first sync | Enable the **Google Drive API** for your project. |
 | A new, empty folder appeared in Drive | The folder path doesn't match. Check spelling and capitalization, and use `/` between folders. Delete the stray folder. |
