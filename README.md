@@ -16,12 +16,13 @@ Works on **Windows, macOS, Linux, Android, and iPad/iPhone**, including mobile d
 - **Conflict-safe**: if a note changed in both places, nothing is overwritten. Your local version keeps the name and the Drive version is saved beside it as `note (conflict YYYY-MM-DD HHmm).md`.
 - **Deletes go to the trash**: deleted files go to Drive's trash (kept 30 days) or Obsidian's trash, never hard-deleted. Deletion sync can be turned off.
 - **Works with existing Drive folders**: point it at a folder that already holds your notes (for example one kept by Google Drive for Desktop). The first sync compares contents, so nothing is duplicated.
+- **Any Drive folder**: a path in My Drive, a folder shared with you, or a computer's folder under *Computers*: paste the folder's drive.google.com link. Shortcuts in My Drive are followed to the real folder.
 - **Several folders, several Drive folders**: sync the whole vault with one Drive folder and, say, your `Work` folder with a folder your team shares.
 - **Folders shared with you as view-only**: Drive's changes download; your edits stay on your device as `(local edit …)` copies instead of failing or overwriting the team's files.
 - **Optional settings sync** (off by default): keep Obsidian settings, themes and community plugins the same on every device, with a list of plugins to keep separate. GSync's own sign-in data and each device's window layout are never synced.
-- **Android large files**: big files move in bounded pieces (up to 16 MB at a time) with live progress, so phones don't run out of memory.
+- **Android large files**: big files move in bounded pieces (up to 16 MB at a time) with live progress, so phones don't run out of memory. Devices whose storage can't append to files (some e-ink tablets) are detected and handled automatically.
 - **Mobile-friendly**: progress is saved every 10 files, large files can be skipped, and an interrupted sync resumes where it stopped.
-- **Fast first sync**: files that already match Drive are recognized by checksum, without downloading them.
+- **Fast first sync**: files that already match Drive are recognized by checksum, without downloading them. Excluded folders (like `node_modules/`) aren't even scanned, and the scan's progress is shown as it goes.
 - **Your own Google credentials**: you create your own OAuth client. No third-party server stores your data or tokens.
 
 ### For businesses: the GSync Teams add-on
@@ -46,9 +47,9 @@ Many Google Drive sync plugins expect to own their Drive folder: start from an e
 
 GSync makes deliberate trade-offs:
 
-- **Setup takes about 10 minutes**, because you create your own Google Cloud OAuth client. Plugins that sign you in through their own service are quicker to set up, in exchange for routing sign-in through the developer's server.
+- **Setup takes about 5–10 minutes**, because you create your own Google Cloud OAuth client (Google's Personal mode makes this quick). Plugins that sign you in through their own service are quicker to set up, in exchange for routing sign-in through the developer's server.
 - **Settings sync is off by default.** Turn it on per device if you want the same settings, themes and plugins everywhere.
-- **The Drive folder is found by its path.** If you rename or move the folder in Google Drive, update the path in GSync's settings.
+- **A folder set by path follows the path.** If you rename or move it in Google Drive, update the path in GSync's settings, or set the folder by its drive.google.com link instead, which keeps working after a rename or move.
 
 ---
 
@@ -68,13 +69,13 @@ GSync makes deliberate trade-offs:
 
 ## ⚠️ Don't double-sync
 
-If a device's vault already lives inside **Google Drive for Desktop** (e.g. `G:\My Drive\...`), Drive for Desktop is already syncing it. Don't also run GSync on that device against the same Drive folder, or two sync engines will fight over the same files.
+If a device's vault already lives inside **Google Drive for Desktop** (e.g. `G:\My Drive\...`, or a folder Drive for Desktop syncs from your computer, shown under *Computers* in Drive), Drive for Desktop is already syncing it. Don't also run GSync on that device against the same Drive folder, or two sync engines will fight over the same files.
 
 A common setup:
 
 | Device | Vault location | Sync method |
 |---|---|---|
-| Windows/Mac computer | Inside the Google Drive for Desktop folder | Google Drive for Desktop (GSync off, or auto-sync set to 0) |
+| Windows/Mac computer | Inside the Google Drive for Desktop folder, or a local folder Drive for Desktop syncs (*Computers*) | Google Drive for Desktop (GSync off, or auto-sync set to 0) |
 | Android phone | Local storage | GSync |
 | iPad / iPhone | On My iPad / On My iPhone | GSync |
 
@@ -295,11 +296,14 @@ GSync remembers what each file looked like on both sides at the last sync:
 | "Access blocked" / `access_denied` | Add your account as a test user on the consent screen, or publish the app. |
 | Publishing asks for a home page or privacy policy | Easiest: make a new project in **Personal mode** (step 1, Option A), which needs no publishing. Or enter GSync's home page and privacy policy URLs on the Branding page (step 1, Option B, step 4). |
 | `client_user_mismatch` | A Personal mode client only works for the Google account that created it. Sign in with that account, or make a client with the account you want to sync. |
-| `invalid_grant`, or sign-in expires every ~7 days | Publish the OAuth app to **In production**, then sign in again. |
+| `invalid_grant`, or sign-in expires every ~7 days | Publish the OAuth app to **In production** (or make a **Personal mode** client, which never expires this way), then sign in again. |
 | `Drive API 403` on first sync | Enable the **Google Drive API** for your project. |
-| A new, empty folder appeared in Drive | The folder path doesn't match. Check spelling and capitalization, and use `/` between folders. Delete the stray folder. |
+| A new, empty folder appeared in Drive | The folder path doesn't match. Check spelling and capitalization, and use `/` between folders, or paste the folder's drive.google.com link instead (GSync never creates a folder for a link). Delete the stray folder. |
+| Can't find a folder under *Computers* or *Shared with me* | Those aren't in My Drive, so a path can't reach them. Paste the folder's drive.google.com link into **Google Drive folder**. |
+| The first sync stays on "scanning Drive…" for a long time | Big trees take a while to list. Exclude folders you don't need in Obsidian, such as `node_modules/`, `.venv` or `build/`: excluded folders aren't scanned. |
 | "The last sync didn't finish…" | Obsidian closed or crashed mid-sync. Progress was saved; tap **Sync now** to resume. |
 | Obsidian crashes during the first mobile sync | Lower **Transfer chunk size** to 4 or 1, and leave the app on one note until the sync finishes. |
+| "Incomplete staged file" on Android | Update GSync: devices that can't append to files are handled since 1.1.2. If it still appears, please [open an issue](https://github.com/dg0988/ObsidianGSync/issues) with the full message. |
 | "Folders in Shared Drives need the GSync Teams add-on" | Install and activate the GSync Teams add-on. Folders shared with you in My Drive work without it. |
 | `Shared drive "…" not found` | Use the Shared Drive's exact name after `Shared drives/`, and check that your account is a member. |
 | "(local edit …)" files appear | That folder is view-only for you. Ask the folder's owner for Editor access, or move your changes to a folder you own. |
@@ -325,7 +329,7 @@ GSync does all the syncing either way; the add-on never syncs files itself. Inst
 - Files go directly between your device and Google's API.
 - Your client ID, client secret, and refresh token are stored only in each device's `.obsidian/plugins/gsync/data.json`. **Never commit or share that file.** The refresh token grants access to your Google Drive.
 - Sign-in uses PKCE. The code passed through the redirect page is useless without the secret verifier that stays on your device.
-- GSync requests the full Drive scope (`https://www.googleapis.com/auth/drive`) so it can see files already in your folder that it didn't create. It only reads and writes inside the folders you configure, and never changes who has access to a folder (only the GSync Teams add-on does that, when you ask it to).
+- GSync requests the full Drive scope (`https://www.googleapis.com/auth/drive`) so it can see files already in your folder that it didn't create, including folders shared with you and under *Computers*. It only reads and writes inside the folders you configure, and never changes who has access to a folder (only the GSync Teams add-on does that, when you ask it to).
 - To revoke access everywhere, remove the app at <https://myaccount.google.com/permissions>.
 
 ---
@@ -335,6 +339,7 @@ GSync does all the syncing either way; the add-on never syncs files itself. Inst
 ```
 npm install
 npm run dev     # watch build
+npm test        # unit tests
 npm run build   # type-check + production build -> main.js
 ```
 
