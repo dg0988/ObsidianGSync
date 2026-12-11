@@ -347,9 +347,16 @@ npm run build   # type-check + production build -> main.js
 
 Releases are built and signed by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)), so the published `main.js` has a verifiable [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds).
 
-1. Update `version` in `manifest.json` and `package.json`, and add it to `versions.json`.
-2. Commit and push.
-3. Publish a GitHub release with a new tag that exactly matches the version (e.g. `1.0.3`, no `v`). Don't attach files: the workflow builds `main.js` from the tagged source, attests it, and attaches `main.js` and `manifest.json`.
+From a clean `main` that has the changes you want to ship:
+
+```
+npm version patch        # or minor, major, or an exact version like 1.2.0
+git push --follow-tags
+```
+
+`npm version` updates `package.json`, `manifest.json` and `versions.json` together, commits them as the new version, and tags that commit (e.g. `1.1.5`, no `v`). Pushing the tag starts the workflow, which checks that all three files match the tag, runs the tests, builds `main.js` from the tagged source, attests it, and publishes a GitHub release with `main.js` and `manifest.json` (plus `styles.css` if there is one). BRAT and the community directory pick it up from there.
+
+To raise the minimum Obsidian version, change `minAppVersion` in `manifest.json` and commit before running `npm version`. If you'd rather write the release notes by hand, edit the release on GitHub afterwards; publishing a release from GitHub's Releases page with a new tag still works too, and the workflow attaches the files to it.
 
 To verify a downloaded `main.js`:
 
