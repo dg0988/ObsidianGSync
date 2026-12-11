@@ -7,6 +7,7 @@ import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./s
 import { runSync, SyncResult, SyncScope, SyncState, underPrefix } from "./sync";
 import { DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
+import { appendTeamsLink, isTeamsInstalled, TEAMS_NEEDED, TeamsOffer, teamsOffer } from "./teams-offer";
 
 interface PluginData {
   settings?: Partial<GSyncSettings>;
@@ -50,6 +51,11 @@ export default class GSyncPlugin extends Plugin {
 
   isTeams(): boolean {
     return this.teams !== null;
+  }
+
+  /** What to offer where GSync says a folder needs GSync Teams; "none" once Teams is active. */
+  teamsOffer(): TeamsOffer {
+    return teamsOffer(this.isTeams(), isTeamsInstalled(this.app));
   }
 
   /** Interface for add-ons such as GSync Teams (see src/api.ts). */
@@ -241,17 +247,17 @@ export default class GSyncPlugin extends Plugin {
       else if (local.split("/").some((seg) => seg.startsWith("."))) problems.set(p.id, "Hidden folders can't be synced.");
       else if (pairs.some((o) => o !== p && o.local && (underPrefix(local, cleanPath(o.local)) || underPrefix(cleanPath(o.local), local))))
         problems.set(p.id, `"${local}" overlaps another folder pair.`);
-      else if (isSharedDrivePath(p.remote) && !this.isTeams()) problems.set(p.id, "Folders in Shared Drives need the GSync Teams add-on.");
+      else if (isSharedDrivePath(p.remote) && !this.isTeams()) problems.set(p.id, TEAMS_NEEDED);
     }
     return problems;
   }
 
-  private async syncAllFolders(quiet: boolean): Promise<SyncResult & { needsRestart: boolean }> {
+  private async syncAllFolders(quiet: boolean): Promise<SyncResult & { needsRestart: boolean; needsTeams: boolean }> {
     const s = this.settings;
     this.drive.resetCache();
-    const total: SyncResult & { needsRestart: boolean } = {
+    const total: SyncResult & { needsRestart: boolean; needsTeams: boolean } = {
       uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0,
-      conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false,
+      conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false, needsTeams: false,
     };
     const add = (r: SyncResult) => {
       total.uploaded += r.uploaded;
@@ -281,6 +287,7 @@ export default class GSyncPlugin extends Plugin {
     for (const [id, msg] of problems) {
       const p = s.pairs.find((x) => x.id === id);
       if (p && (p.local || p.remote)) total.errors.push(`Folder pair "${p.local || p.remote}": ${msg}`);
+      if (msg === TEAMS_NEEDED) total.needsTeams = true;
     }
 
     const jobs: { id: string; scope: Omit<SyncScope, "readOnly">; state: () => SyncState }[] = [
@@ -298,6 +305,7 @@ export default class GSyncPlugin extends Plugin {
     if (isSharedDrivePath(s.remoteFolder) && !this.isTeams()) {
       jobs.shift();
       total.errors.push("The whole-vault Drive folder is in a Shared Drive, which needs the GSync Teams add-on.");
+      total.needsTeams = true;
     }
 
     for (const job of jobs) {
@@ -364,6 +372,14 @@ export default class GSyncPlugin extends Plugin {
       if (r.errors.length) {
         console.error("[gsync] errors", r.errors);
         new Notice(`${r.errors.length} file(s) failed to sync. First: ${r.errors[0]}`, 15000);
+      }
+      // Only on a sync the user started, so auto-sync never repeats it.
+      const offer = this.teamsOffer();
+      if (r.needsTeams && !quiet && offer !== "none") {
+        const msg = createFragment();
+        msg.appendText(`GSync: ${TEAMS_NEEDED}`);
+        appendTeamsLink(msg, offer);
+        new Notice(msg, 15000);
       }
       if (r.readOnlyKept.length) {
         new Notice(`${r.readOnlyKept.length} change(s) in view-only folders stayed on this device (edits are kept as "(local edit …)" copies):\n${r.readOnlyKept.slice(0, 5).join("\n")}`, 15000);
