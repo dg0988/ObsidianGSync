@@ -6,6 +6,8 @@ import { DRIVE_FILE_FIELDS as FIELDS } from "./remote-metadata";
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
 export const FOLDER_MIME = "application/vnd.google-apps.folder";
+/** Drive folders listed at the same time while scanning a tree. */
+const LIST_CONCURRENCY = 4;
 
 export interface RemoteFile {
   id: string;
@@ -264,19 +266,33 @@ export class DriveClient {
     return { canEdit: c.canAddChildren !== false && c.canEdit !== false, inSharedDrive: !!f.driveId, canShare: !!c.canShare };
   }
 
-  async listTree(rootId: string): Promise<RemoteTree> {
+  /**
+   * List every file under a folder. `skip` gets each item's path inside the folder; a skipped
+   * folder isn't walked at all. Folders are listed a few at a time, and `progress` reports how
+   * far the listing has got.
+   */
+  async listTree(
+    rootId: string,
+    opts: { skip?: (path: string, isFolder: boolean) => boolean; progress?: (folders: number, items: number) => void } = {}
+  ): Promise<RemoteTree> {
     const files = new Map<string, RemoteFile>();
     const folders = new Map<string, string>([["", rootId]]);
     const warnings: string[] = [];
     const queue: [string, string][] = [["", rootId]];
-    while (queue.length) {
-      const [prefix, id] = queue.shift() as [string, string];
-      for (const f of await this.listChildren(id)) {
+    let listedFolders = 0, items = 0;
+    const visit = async (prefix: string, id: string) => {
+      const children = await this.listChildren(id);
+      listedFolders++;
+      items += children.length;
+      opts.progress?.(listedFolders, items);
+      for (const f of children) {
         // Hidden files and folders (.obsidian, .git, .trash ...) are never part of note sync,
         // so don't spend requests walking them. Settings sync lists the config folder itself.
         if (f.name.startsWith(".")) continue;
         const path = prefix ? `${prefix}/${f.name}` : f.name;
-        if (f.mimeType === FOLDER_MIME) {
+        const isFolder = f.mimeType === FOLDER_MIME;
+        if (opts.skip?.(path, isFolder)) continue;
+        if (isFolder) {
           const driveId = this.driveOf.get(id);
           if (driveId) this.driveOf.set(f.id, driveId);
           if (!folders.has(path)) {
@@ -290,6 +306,22 @@ export class DriveClient {
         } else {
           files.set(path, f);
         }
+      }
+    };
+    // A few folders at a time: much faster for big trees, gentle on Drive's rate limits.
+    const running = new Set<Promise<void>>();
+    while (queue.length || running.size) {
+      while (queue.length && running.size < LIST_CONCURRENCY) {
+        const [prefix, id] = queue.shift() as [string, string];
+        const task: Promise<void> = visit(prefix, id).finally(() => running.delete(task));
+        running.add(task);
+      }
+      if (!running.size) continue;
+      try {
+        await Promise.race(running);
+      } catch (e) {
+        await Promise.allSettled(running); // let the other listings finish before giving up
+        throw e;
       }
     }
     return { files, folders, warnings };

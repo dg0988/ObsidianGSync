@@ -266,6 +266,10 @@ export default class GSyncPlugin extends Plugin {
         this.activeProgress?.files(done, count);
         this.renderProgress(done === count, transferred > 0 || !quiet);
       },
+      scanning: (folders: number, items: number) => {
+        this.activeProgress?.scan(folders, items);
+        this.renderProgress(false, !quiet);
+      },
       transfer: (progress: Parameters<NonNullable<Parameters<typeof runSync>[4]["transfer"]>>[0]) => {
         const changed = this.activeProgress?.transfer(progress);
         this.renderProgress(changed, true);

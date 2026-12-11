@@ -75,13 +75,17 @@ function fakeDrive(initial: Record<string, string>) {
     ensureChildFolder: async (parent: string, name: string) => `${parent}/${name}`,
     createFolder: async (name: string, parent: string) => `${parent}/${name}`,
     folderAccess: async () => ({ canEdit: true, inSharedDrive: false, canShare: true }),
-    listTree: async (root: string) => {
+    skipped: [] as string[],
+    listTree: async (root: string, opts: { skip?: (path: string, isFolder: boolean) => boolean } = {}) => {
       const out = new Map<string, ReturnType<typeof meta>>();
       const folders = new Map<string, string>([['', root]]);
       for (const path of files.keys()) {
         if (!path.startsWith(root + '/')) continue;
         const rel = path.slice(root.length + 1);
         if (rel.split('/').some((s) => s.startsWith('.'))) continue; // like the real client
+        const parts0 = rel.split('/');
+        const skippedAt = parts0.findIndex((_, i) => opts.skip?.(parts0.slice(0, i + 1).join('/'), i < parts0.length - 1));
+        if (skippedAt >= 0) { drive.skipped.push(parts0.slice(0, skippedAt + 1).join('/')); continue; }
         out.set(rel, meta(path));
         const parts = rel.split('/');
         for (let i = 1; i < parts.length; i++) folders.set(parts.slice(0, i).join('/'), `${root}/${parts.slice(0, i).join('/')}`);
@@ -342,4 +346,18 @@ test('a shortcut to a shared folder in a My Drive path resolves to the shared fo
   };
   assert.equal(await drive.ensureFolderPath('Obsidian/Team'), 'teamshared');
   assert.deepEqual(created, [], 'no duplicate folder is created');
+});
+
+test('excluded folders are skipped in the Drive listing, using vault paths for folder pairs', async () => {
+  const v = fakeVault({ 'Work/a.md': 'A' });
+  const d = fakeDrive({ 'Team/Work/b.md': 'B', 'Team/Work/app/node_modules/x.js': 'X', 'Team/Work/Templates/t.md': 'T' });
+  const state: SyncState = {};
+  const r = await runSync(v.app as any, d.drive as any, { ...settings, excludes: 'node_modules/\n/Work/Templates/' }, state, hooks,
+    { localPrefix: 'Work', remotePath: 'Team/Work', otherPrefixes: [], readOnly: false });
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(d.drive.skipped.sort(), ['Templates', 'app/node_modules']);
+  assert.equal(v.text('Work/b.md'), 'B');
+  assert.equal(v.text('Work/app/node_modules/x.js'), undefined);
+  assert.equal(v.text('Work/Templates/t.md'), undefined);
+  assert.deepEqual(d.calls.trashed, [], 'excluded Drive files are left alone');
 });

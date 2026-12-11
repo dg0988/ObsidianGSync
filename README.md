@@ -247,13 +247,17 @@ Off by default. Turn it on, per device, under **Settings → GSync → Plugins a
 
 ```
 # comments start with #
-Templates/        # a folder (prefix) and everything in it
+node_modules/     # any folder with this name, at any depth, and everything in it
+/Templates/       # only the Templates folder at the top of the vault
+Projects/build/   # a path from the top of the vault, and everything in it
 *.exe             # a file extension
-desktop.ini       # an exact file name, anywhere
+desktop.ini       # a file (or folder) name, anywhere
 Notes/draft.md    # an exact path
 ```
 
-Excluded files stay in Drive and on other devices; they just aren't synced to this one.
+A name without `/` in the middle (`node_modules`, `node_modules/`, `desktop.ini`) matches at any depth. A rule that starts with `/` or has a `/` in the middle matches from the top of the vault (or of a folder pair's folder).
+
+Excluded folders aren't even scanned in Drive, so excluding big folders like `node_modules/`, `.venv`, `dist/` or `build/` also makes syncing faster. Excluded files stay in Drive and on other devices; they just aren't synced to this one.
 
 ---
 

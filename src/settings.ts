@@ -44,7 +44,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   autoSyncMinutes: 10,
   syncOnStartup: true,
   propagateDeletes: true,
-  excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
+  excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
   pairs: [],
@@ -274,7 +274,7 @@ export class GSyncSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Exclude")
-      .setDesc("Folder/ prefixes, *.ext patterns, or exact file names.")
+      .setDesc("Folder names (node_modules/, any depth), /Top/level/ paths, *.ext patterns, or file names. Excluded folders aren't scanned in Drive.")
       .addTextArea((t) => {
         t.inputEl.rows = 6;
         t.setValue(s.excludes).onChange(async (v) => {

@@ -47,6 +47,8 @@ export interface SyncHooks {
   checkpoint: () => Promise<void>;
   transfer?: (progress: TransferProgress) => void;
   progress: (done: number, total: number, transferred: number) => void;
+  /** While the Drive folder is being listed: folders listed so far and items found. */
+  scanning?: (folders: number, items: number) => void;
 }
 
 const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
@@ -58,16 +60,26 @@ function parseExcludes(raw: string): string[] {
     .filter((s) => s && !s.startsWith("#"));
 }
 
-function isExcluded(path: string, rules: string[], configDir: string): boolean {
+/**
+ * Exclude rules, one per line (gitignore-like):
+ * - `*.tmp`: any file whose name ends in .tmp
+ * - `node_modules` or `node_modules/`: any file or folder with that name, at any depth, and everything inside it
+ * - `Templates/Daily/` or `/Templates/`: that path from the vault (or folder pair) root, and everything inside it
+ * Works for folder paths too: if a folder is excluded, so is everything in it, which lets the
+ * Drive listing skip excluded folders without walking them.
+ */
+export function isExcluded(path: string, rules: string[], configDir: string): boolean {
   // Never touch the vault config folder (usually .obsidian, but user-configurable)
   // or any hidden file/folder (.trash, .git ...) on either side.
   if (configDir && (path === configDir || path.startsWith(configDir + "/"))) return true;
-  if (path.split("/").some((seg) => seg.startsWith("."))) return true;
-  const name = path.split("/").pop() ?? path;
+  const segments = path.split("/");
+  if (segments.some((seg) => seg.startsWith("."))) return true;
   return rules.some((r) => {
     if (r.startsWith("*.")) return path.toLowerCase().endsWith(r.slice(1).toLowerCase());
-    if (r.endsWith("/")) return path.startsWith(r);
-    return path === r || name === r || path.startsWith(r + "/");
+    const anchored = r.replace(/^\/+|\/+$/g, "");
+    if (!anchored) return false;
+    if (r.startsWith("/") || anchored.includes("/")) return path === anchored || path.startsWith(anchored + "/");
+    return segments.includes(anchored);
   });
 }
 
@@ -118,7 +130,15 @@ export async function runSync(
   if (android) res.warnings.push(...await android.recover());
 
   const rootId = await drive.ensureFolderPath(scope.remotePath);
-  const listed: RemoteTree = await drive.listTree(rootId);
+  // Don't walk Drive folders this pair will never sync: excluded ones (node_modules/ ...) and
+  // vault folders that belong to other pairs.
+  const listed: RemoteTree = await drive.listTree(rootId, {
+    skip: (rel) => {
+      const path = toVault(rel);
+      return isExcluded(path, rules, configDir) || !inScope(path);
+    },
+    progress: hooks.scanning,
+  });
   res.warnings.push(...listed.warnings);
   // Re-key the Drive listing by vault path, so the rest of the engine works in vault paths.
   const tree: RemoteTree = { files: new Map(), folders: new Map(), warnings: listed.warnings };

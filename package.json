@@ -1,6 +1,6 @@
 {
   "name": "gsync",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "description": "GSync: two-way sync between an Obsidian vault and Google Drive",
   "main": "main.js",
   "scripts": {

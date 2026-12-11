@@ -12,7 +12,14 @@ export class SyncProgress {
   private total = 0;
   private current: TransferProgress | null = null;
   private started = 0;
+  private scanned: { folders: number; items: number } | null = null;
   constructor(private now: () => number = () => performance.now()) {}
+  /** Listing the Drive folder, before files are compared. */
+  scan(folders: number, items: number): void {
+    this.scanned = { folders, items };
+    this.done = this.total = 0;
+    this.current = null;
+  }
   files(done: number, total: number): void {
     if (done !== this.done) this.current = null;
     this.done = done;
@@ -25,7 +32,10 @@ export class SyncProgress {
     return changed;
   }
   text(): string {
-    const lines = [this.total ? `GSync: ${this.done}/${this.total} files checked` : 'GSync: preparing sync…'];
+    const scan = this.scanned;
+    const lines = [this.total ? `GSync: ${this.done}/${this.total} files checked`
+      : scan ? `GSync: scanning Drive… ${scan.folders} folder${scan.folders === 1 ? '' : 's'}, ${scan.items} item${scan.items === 1 ? '' : 's'}`
+      : 'GSync: preparing sync…'];
     const p = this.current;
     if (!p) return lines[0];
     const label = { download: '↓ Downloading', upload: '↑ Uploading', compare: 'Comparing', install: 'Saving', hash: 'Hashing' }[p.phase];
