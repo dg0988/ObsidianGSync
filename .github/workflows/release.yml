@@ -1,38 +1,68 @@
 name: Release
 
-# Publish a GitHub release (tag = manifest version, e.g. 1.0.2) and this
-# workflow builds main.js from the tagged source, creates signed build
-# provenance attestations, and attaches main.js + manifest.json to the release.
+# Push a version tag (e.g. 1.1.5, no "v") and this workflow checks that the
+# tag matches package.json, manifest.json and versions.json, runs the tests,
+# builds main.js from the tagged source, creates signed build provenance
+# attestations, and publishes a GitHub release with main.js, manifest.json
+# (and styles.css if the plugin ever has one). BRAT and the Obsidian
+# community directory read those files from the latest release.
+#
+# The usual way to cut a release is:
+#   npm version patch      # or minor / major / 1.2.0
+#   git push --follow-tags
+#
+# If a release for the tag already exists (for example one created on
+# GitHub's Releases page, which also pushes the tag), the files are attached
+# to it instead of creating a second release.
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  contents: write      # upload release assets
+  contents: write      # create the release and upload its files
   id-token: write      # sign attestations
   attestations: write  # store attestations
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.release.tag_name }}
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
-      - run: npm run build
-
-      - name: Check manifest version matches tag
+      - name: Check versions match the tag
         run: |
-          V=$(node -p "require('./manifest.json').version")
-          T="${{ github.event.release.tag_name }}"
-          if [ "$V" != "$T" ]; then echo "manifest.json version $V does not match tag $T"; exit 1; fi
+          node -e '
+            const fs = require("fs");
+            const tag = process.env.TAG;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const manifest = JSON.parse(fs.readFileSync("manifest.json", "utf8"));
+            const versions = JSON.parse(fs.readFileSync("versions.json", "utf8"));
+            const problems = [];
+            if (pkg !== tag) problems.push(`package.json version ${pkg} does not match tag ${tag}`);
+            if (manifest.version !== tag) problems.push(`manifest.json version ${manifest.version} does not match tag ${tag}`);
+            if (versions[tag] !== manifest.minAppVersion) problems.push(`versions.json needs "${tag}": "${manifest.minAppVersion}"`);
+            if (problems.length) {
+              problems.forEach((p) => console.error(p));
+              console.error("Tip: npm version <patch|minor|major> bumps all three together.");
+              process.exit(1);
+            }
+          '
+
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
 
       - uses: actions/attest-build-provenance@v2
         with:
@@ -40,7 +70,14 @@ jobs:
             main.js
             manifest.json
 
-      - name: Attach assets to release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" main.js manifest.json --clobber
+        run: |
+          FILES="main.js manifest.json"
+          if [ -f styles.css ]; then FILES="$FILES styles.css"; fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" $FILES --clobber
+          else
+            gh release create "$TAG" $FILES --title "$TAG" --generate-notes --verify-tag
+          fi
