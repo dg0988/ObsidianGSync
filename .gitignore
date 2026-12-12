@@ -3,3 +3,6 @@ main.js
 data.json
 *.zip
 
+
+# Speed test results
+gsync-bench-*.json
