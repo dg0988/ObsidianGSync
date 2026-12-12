@@ -2,8 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Platform, TFile } from 'obsidian';
 import { runSync, SyncState } from '../src/sync';
-import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, runConfigSync } from '../src/config-sync';
+import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, notSyncedReason, runConfigSync } from '../src/config-sync';
+import { reportSections, settingsNeedAttention, settingsSummary } from '../src/sync-report';
 import { isSharedDrivePath, withAllDrives } from '../src/drive';
+import { SyncProgress } from '../src/progress';
+import { md5 } from '@noble/hashes/legacy.js';
 
 // These tests cover the desktop/iOS code path; Android transfers are covered in transfer.test.ts.
 (Platform as { isAndroidApp: boolean }).isAndroidApp = false;
@@ -63,10 +66,11 @@ function fakeDrive(initial: Record<string, string>) {
   let n = 0;
   const files = new Map<string, { id: string; bytes: Uint8Array; v: number }>();
   for (const [k, v] of Object.entries(initial)) files.set(k, { id: `f${++n}`, bytes: enc(v), v: 1 });
-  const calls = { uploads: [] as string[], trashed: [] as string[] };
+  const calls = { uploads: [] as string[], trashed: [] as string[], downloads: [] as string[] };
+  const md5Hex = (b: Uint8Array) => Array.from(md5(b), (x) => x.toString(16).padStart(2, '0')).join('');
   const meta = (path: string) => {
     const f = files.get(path)!;
-    return { id: f.id, name: path.split('/').pop()!, mimeType: 'text/plain', md5Checksum: `${f.id}v${f.v}`, modifiedTime: '', size: String(f.bytes.length) };
+    return { id: f.id, name: path.split('/').pop()!, mimeType: 'text/plain', md5Checksum: md5Hex(f.bytes), modifiedTime: '', size: String(f.bytes.length) };
   };
   const byId = (id: string) => [...files.entries()].find(([, f]) => f.id === id)!;
   const drive = {
@@ -92,7 +96,7 @@ function fakeDrive(initial: Record<string, string>) {
       }
       return { files: out, folders, warnings: [] };
     },
-    download: async (id: string) => byId(id)[1].bytes.slice().buffer,
+    download: async (id: string) => { const [path, f] = byId(id); calls.downloads.push(path); return f.bytes.slice().buffer; },
     getFile: async (id: string) => meta(byId(id)[0]),
     createFile: async (name: string, parent: string, data: ArrayBuffer) => {
       const path = `${parent}/${name}`;
@@ -257,6 +261,123 @@ test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s
   assert.equal(r4.uploaded + r4.downloaded + r4.deleted, 0);
   assert.equal(d.calls.uploads.length, before);
   assert.equal(r4.needsRestart, false);
+});
+
+test('settings sync: first run compares by MD5, so files that already match are not downloaded', async () => {
+  const v = fakeVault({
+    '.obsidian/app.json': '{"a":1}',
+    '.obsidian/themes/Minimal/theme.css': 'same theme',
+    '.obsidian/snippets/wide.css': 'same snippet',
+  });
+  const d = fakeDrive({
+    'Notes/.obsidian/app.json': '{"a":2}',
+    'Notes/.obsidian/themes/Minimal/theme.css': 'same theme',
+    'Notes/.obsidian/snippets/wide.css': 'same snippet',
+  });
+  const state: SyncState = {};
+  const r = await runConfigSync(v.app as any, d.drive as any, { ...DEFAULT_CONFIG_SYNC, enabled: true }, 'Notes', state, { propagateDeletes: true, maxBytes: 0 });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.downloaded, 1);
+  assert.deepEqual(d.calls.downloads, ['Notes/.obsidian/app.json'], 'only the file that differs is fetched');
+  assert.equal(v.text('.obsidian/app.json'), '{"a":2}');
+  assert.ok(state['themes/Minimal/theme.css'] && state['snippets/wide.css'], 'matching files are recorded');
+});
+
+test('settings sync reports progress, saves state as it goes, and lists files over the size limit', async () => {
+  const initial: Record<string, string> = { 'Notes/.obsidian/plugins/big/main.js': 'x'.repeat(50) };
+  for (let i = 0; i < 25; i++) initial[`Notes/.obsidian/snippets/s${String(i).padStart(2, '0')}.css`] = `snippet ${i}`;
+  const v = fakeVault({});
+  const d = fakeDrive(initial);
+  const state: SyncState = {};
+  const seen: [number, number][] = [];
+  const transfers: string[] = [];
+  const saved: number[] = [];
+  const r = await runConfigSync(v.app as any, d.drive as any, { ...DEFAULT_CONFIG_SYNC, enabled: true }, 'Notes', state, { propagateDeletes: true, maxBytes: 40 }, {
+    progress: (done, total) => seen.push([done, total]),
+    transfer: (p) => transfers.push(`${p.phase} ${p.path}`),
+    checkpoint: async () => { saved.push(Object.keys(state).length); },
+  });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.downloaded, 25);
+  assert.deepEqual(r.skipped, ['.obsidian/plugins/big/main.js'], 'a skipped file is reported, with its path');
+  assert.deepEqual(r.items.find((i) => i.outcome === 'skipped'), { path: '.obsidian/plugins/big/main.js', outcome: 'skipped', reason: '0.0 MB, over the 0 MB file size limit' });
+  assert.equal(r.checked, 26);
+  assert.deepEqual(seen[0], [0, 26]);
+  assert.deepEqual(seen[seen.length - 1], [26, 26], 'progress ends with everything checked');
+  assert.ok(transfers.includes('download .obsidian/snippets/s00.css'));
+  assert.ok(saved.length >= 2 && saved[0] >= 10, 'state is saved during the run, not only at the end');
+});
+
+test('themes, snippets and every plugin are in scope; only GSync, the separate list and turned-off options leave things out', () => {
+  const cfg = { ...DEFAULT_CONFIG_SYNC, enabled: true };
+  for (const rel of ['themes/Minimal/theme.css', 'themes/Minimal/manifest.json', 'snippets/wide.css', 'plugins/hearth/main.js', 'plugins/hearth/styles.css', 'plugins/hearth/data.json'])
+    assert.ok(configCategory(rel, cfg), rel);
+  assert.equal(notSyncedReason('plugins/hearth/main.js', cfg), null);
+  assert.deepEqual(notSyncedReason('plugins/gsync/data.json', cfg), { key: 'plugins/gsync', reason: "GSync's own sign-in data stays on each device" });
+  assert.deepEqual(notSyncedReason('plugins/obsidian-git/main.js', { ...cfg, excludedPlugins: 'obsidian-git' }), { key: 'plugins/obsidian-git', reason: 'listed in "Keep these plugins separate"' });
+  assert.deepEqual(notSyncedReason('snippets/wide.css', { ...cfg, appearance: false }), { key: 'snippets', reason: '"Appearance" is turned off in GSync\'s settings sync options' });
+  assert.deepEqual(notSyncedReason('workspace.json', cfg), { key: 'workspace.json', reason: 'window layout stays on each device' });
+  assert.equal(notSyncedReason('plugins/x/.git/HEAD', cfg), null, 'hidden files are not worth reporting');
+});
+
+test('settings sync report: what synced, what was skipped and why, what failed, and what the settings leave out', async () => {
+  const v = fakeVault({ '.obsidian/plugins/gsync/data.json': '{}', '.obsidian/workspace.json': 'layout' });
+  const d = fakeDrive({
+    'Notes/.obsidian/themes/Minimal/theme.css': 'theme',
+    'Notes/.obsidian/plugins/hearth/main.js': 'x'.repeat(60),
+    'Notes/.obsidian/plugins/obsidian-git/main.js': 'git',
+    'Notes/.obsidian/snippets/broken.css': 'snip',
+  });
+  const realDownload = d.drive.download;
+  d.drive.download = async (id: string) => {
+    if ([...d.files.entries()].find(([, f]) => f.id === id)![0].endsWith('broken.css')) throw new Error('HTTP 500');
+    return realDownload(id);
+  };
+  const cfg = { ...DEFAULT_CONFIG_SYNC, enabled: true, excludedPlugins: 'obsidian-git' };
+  const r = await runConfigSync(v.app as any, d.drive as any, cfg, 'Notes', {}, { propagateDeletes: true, maxBytes: 50 });
+  assert.deepEqual(r.items, [
+    { path: '.obsidian/plugins/gsync', outcome: 'not synced', reason: "GSync's own sign-in data stays on each device" },
+    { path: '.obsidian/plugins/obsidian-git', outcome: 'not synced', reason: 'listed in "Keep these plugins separate"' },
+    { path: '.obsidian/workspace.json', outcome: 'not synced', reason: 'window layout stays on each device' },
+    { path: '.obsidian/plugins/hearth/main.js', outcome: 'skipped', reason: '0.0 MB, over the 0 MB file size limit' },
+    { path: '.obsidian/snippets/broken.css', outcome: 'failed', reason: 'HTTP 500' },
+    { path: '.obsidian/themes/Minimal/theme.css', outcome: 'downloaded' },
+  ]);
+  assert.equal(settingsSummary(r), 'GSync: settings and plugins finished. 3 files checked, ↓1, 1 skipped, 1 failed.');
+  assert.ok(settingsNeedAttention(r));
+  const sections = reportSections({ finishedAt: new Date(0), notes: { skipped: [], errors: [] }, settings: r });
+  assert.deepEqual(sections.map((x) => x.title), [
+    'Settings and plugins: failed',
+    'Settings and plugins: skipped',
+    'Settings and plugins: synced',
+    'Settings and plugins: not synced by your settings',
+  ]);
+  assert.deepEqual(sections[2].lines, ['downloaded: .obsidian/themes/Minimal/theme.css']);
+});
+
+test('sync report says when settings sync did not run, and when it found nothing to do', () => {
+  const notRun = reportSections({ finishedAt: new Date(0), notes: { skipped: ['big.mp4'], errors: [] }, settings: null, settingsNotRun: "Didn't run: the whole-vault Drive folder is view-only for you." });
+  assert.deepEqual(notRun, [
+    { title: 'Settings and plugins', lines: ["Didn't run: the whole-vault Drive folder is view-only for you."] },
+    { title: 'Notes: skipped (over the file size limit)', lines: ['big.mp4'] },
+  ]);
+  const quiet = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], skipped: [], items: [], checked: 12, needsRestart: false };
+  assert.deepEqual(reportSections({ finishedAt: new Date(0), notes: { skipped: [], errors: [] }, settings: quiet }), [
+    { title: 'Settings and plugins', lines: ['Up to date. 12 files checked.'] },
+  ]);
+  assert.equal(settingsSummary(quiet), 'GSync: settings and plugins finished. 12 files checked.');
+  assert.equal(settingsNeedAttention(quiet), false);
+});
+
+test('progress text names settings sync separately from note sync', () => {
+  const p = new SyncProgress(() => 0);
+  p.files(120, 120);
+  assert.equal(p.text(), 'GSync: 120/120 files checked');
+  p.settings(0, 0);
+  assert.equal(p.text(), 'GSync: checking settings and plugins…');
+  p.settings(3, 40);
+  p.transfer({ phase: 'download', path: '.obsidian/themes/Minimal/theme.css' });
+  assert.equal(p.text(), 'GSync: settings and plugins 3/40 files checked\n↓ Downloading: .obsidian/themes/Minimal/theme.css');
 });
 
 // ---- Shared Drives ---------------------------------------------------------

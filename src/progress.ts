@@ -13,15 +13,27 @@ export class SyncProgress {
   private current: TransferProgress | null = null;
   private started = 0;
   private scanned: { folders: number; items: number } | null = null;
+  /** What the file count refers to: notes, or settings and plugins. */
+  private stage: 'files' | 'settings' = 'files';
   constructor(private now: () => number = () => performance.now()) {}
   /** Listing the Drive folder, before files are compared. */
   scan(folders: number, items: number): void {
+    this.stage = 'files';
     this.scanned = { folders, items };
     this.done = this.total = 0;
     this.current = null;
   }
   files(done: number, total: number): void {
+    if (this.stage !== 'files') this.current = null;
+    this.stage = 'files';
     if (done !== this.done) this.current = null;
+    this.done = done;
+    this.total = total;
+  }
+  /** Settings sync: Obsidian settings, themes, snippets and plugins in the config folder. */
+  settings(done: number, total: number): void {
+    if (this.stage !== 'settings' || done !== this.done) this.current = null;
+    this.stage = 'settings';
     this.done = done;
     this.total = total;
   }
@@ -33,7 +45,9 @@ export class SyncProgress {
   }
   text(): string {
     const scan = this.scanned;
-    const lines = [this.total ? `GSync: ${this.done}/${this.total} files checked`
+    const lines = [this.stage === 'settings'
+      ? (!this.total ? 'GSync: checking settings and plugins…' : `GSync: settings and plugins ${this.done}/${this.total} files checked`)
+      : this.total ? `GSync: ${this.done}/${this.total} files checked`
       : scan ? `GSync: scanning Drive… ${scan.folders} folder${scan.folders === 1 ? '' : 's'}, ${scan.items} item${scan.items === 1 ? '' : 's'}`
       : 'GSync: preparing sync…'];
     const p = this.current;
