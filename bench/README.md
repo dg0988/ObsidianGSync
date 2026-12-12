@@ -43,9 +43,11 @@ Use a test Google account, not the one with your real notes.
    Use `node bench/run.mjs ...` rather than `npm run bench -- ...` in PowerShell, because PowerShell
    can drop the `--` and the options then go to npm.
 
-Leave the computer awake while it runs. The first upload and download of the whole vault send
-over 10,000 files one at a time, so a full run on the simulated phone link takes well over an
-hour. The results print as each step finishes and are saved to `gsync-bench-<date>.json` in the
+Leave the computer awake while it runs (Windows Settings > System > Power: set sleep to Never for
+now). GSync sends files one at a time, about one Drive request per file, so the first upload and
+the first download are each over 10,000 requests and the folder move is about 6,000. On the
+simulated phone link with the stand-in Drive, the upload took 23 minutes and the download 21.
+Google adds its own time to every request, so plan on two to three hours for a full run. The results print as each step finishes and are saved to `gsync-bench-<date>.json` in the
 repository folder.
 
 ## Options
