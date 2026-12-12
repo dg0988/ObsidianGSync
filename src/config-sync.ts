@@ -1,5 +1,7 @@
 import type { App, DataAdapter } from "obsidian";
+import { md5 } from "@noble/hashes/legacy.js";
 import type { DriveClient, RemoteFile } from "./drive";
+import type { TransferProgress } from "./progress";
 import type { SyncRecord, SyncState } from "./sync";
 
 /**
@@ -101,8 +103,28 @@ export interface ConfigSyncResult {
   downloaded: number;
   deleted: number;
   errors: string[];
+  /** Config files skipped because they are over the size limit (full vault paths). */
+  skipped: string[];
   /** True when something arrived from Drive that needs an Obsidian restart. */
   needsRestart: boolean;
+}
+
+export interface ConfigSyncHooks {
+  /** Called before each file, and once more at the end, with how many files have been checked. */
+  progress?: (done: number, total: number) => void;
+  /** The file being transferred, so the progress notice can show it. */
+  transfer?: (progress: TransferProgress) => void;
+  /** Saves sync state, so an interrupted settings sync resumes instead of starting over. */
+  checkpoint?: () => Promise<void>;
+}
+
+function md5Hex(data: ArrayBuffer): string {
+  return Array.from(md5(new Uint8Array(data)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function sameBytes(x: ArrayBuffer, y: ArrayBuffer): boolean {
+  const a = new Uint8Array(x), b = new Uint8Array(y);
+  return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
 const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
@@ -144,11 +166,12 @@ export async function runConfigSync(
   cfg: ConfigSyncSettings,
   mainRootId: string,
   state: SyncState,
-  opts: { propagateDeletes: boolean; maxBytes: number }
+  opts: { propagateDeletes: boolean; maxBytes: number },
+  hooks: ConfigSyncHooks = {}
 ): Promise<ConfigSyncResult> {
   const adapter = app.vault.adapter;
   const configDir = app.vault.configDir;
-  const res: ConfigSyncResult = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], needsRestart: false };
+  const res: ConfigSyncResult = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], skipped: [], needsRestart: false };
   const rootId = await drive.ensureChildFolder(mainRootId, configDir);
   const tree = await drive.listTree(rootId);
   const local = new Set((await listLocal(adapter, configDir)).filter((rel) => configCategory(rel, cfg)));
@@ -174,13 +197,30 @@ export async function runConfigSync(
     }
     return parentId;
   };
+  const download = (rel: string, id: string) => {
+    hooks.transfer?.({ phase: "download", path: full(rel) });
+    return drive.download(id);
+  };
   const write = async (rel: string, data: ArrayBuffer) => {
     await ensureLocalDir(adapter, full(rel));
     await adapter.writeBinary(full(rel), data);
     res.needsRestart = true;
   };
-  const upload = async (rel: string, data: ArrayBuffer, remoteId?: string): Promise<RemoteFile> =>
-    remoteId ? drive.updateFile(remoteId, data) : drive.createFile(rel.split("/").pop() as string, await remoteParent(rel), data);
+  const upload = async (rel: string, data: ArrayBuffer, remoteId?: string): Promise<RemoteFile> => {
+    hooks.transfer?.({ phase: "upload", path: full(rel) });
+    return remoteId ? drive.updateFile(remoteId, data) : drive.createFile(rel.split("/").pop() as string, await remoteParent(rel), data);
+  };
+  /**
+   * First time both sides have a file: is Drive's copy different? Drive's MD5 answers that
+   * without downloading, which keeps a first sync (or one resumed after an interruption) fast.
+   * Returns Drive's bytes when they had to be fetched.
+   */
+  const differsFromDrive = async (rel: string, local: ArrayBuffer, r: RemoteFile): Promise<{ differs: boolean; data?: ArrayBuffer }> => {
+    if (r.size !== undefined && Number(r.size) !== local.byteLength) return { differs: true };
+    if (r.md5Checksum) return { differs: md5Hex(local) !== r.md5Checksum.toLowerCase() };
+    const data = await download(rel, r.id);
+    return { differs: !sameBytes(local, data), data };
+  };
   const changedLocally = async (rel: string, s: SyncRecord) => {
     const st = await adapter.stat(full(rel));
     return !st || st.mtime !== s.localMtime || st.size !== s.localSize;
@@ -190,7 +230,7 @@ export async function runConfigSync(
   const syncPluginList = async (rel: string, r: RemoteFile | undefined, s: SyncRecord | undefined) => {
     const hasLocal = local.has(rel);
     const L = hasLocal ? parseIds(await adapter.read(full(rel))) : null;
-    const R = r ? parseIds(dec.decode(await drive.download(r.id))) : null;
+    const R = r ? parseIds(dec.decode(await download(rel, r.id))) : null;
     if (hasLocal && L === null) throw new Error("Local community-plugins.json is not valid JSON");
     const lChanged = hasLocal && (!s || (await changedLocally(rel, s)));
     const rChanged = !!r && (!s || rev(r) !== s.remoteRev || r.id !== s.remoteId);
@@ -212,14 +252,27 @@ export async function runConfigSync(
   };
 
   const paths = Array.from(new Set([...local, ...remote.keys(), ...Object.keys(state)])).sort();
-  for (const rel of paths) {
+  const work = () => res.uploaded + res.downloaded + res.deleted;
+  let lastCheckpointWork = 0;
+  let lastCheckpointAt = Date.now();
+  for (const [i, rel] of paths.entries()) {
+    hooks.progress?.(i, paths.length);
+    // Save progress every 10 transfers or 5 seconds, so an interrupted run picks up where it left off.
+    if (hooks.checkpoint && (work() - lastCheckpointWork >= 10 || (work() > lastCheckpointWork && Date.now() - lastCheckpointAt > 5000))) {
+      await hooks.checkpoint();
+      lastCheckpointWork = work();
+      lastCheckpointAt = Date.now();
+    }
     try {
       if (!configCategory(rel, cfg)) continue;
       const hasLocal = local.has(rel);
       const r = remote.get(rel);
       const s = state[rel];
       const st = hasLocal ? await adapter.stat(full(rel)) : null;
-      if (opts.maxBytes > 0 && ((st && st.size > opts.maxBytes) || (r && Number(r.size ?? 0) > opts.maxBytes))) continue;
+      if (opts.maxBytes > 0 && ((st && st.size > opts.maxBytes) || (r && Number(r.size ?? 0) > opts.maxBytes))) {
+        res.skipped.push(full(rel));
+        continue;
+      }
       if (rel === "community-plugins.json") {
         await syncPluginList(rel, r, s);
         continue;
@@ -228,11 +281,9 @@ export async function runConfigSync(
         const lChanged = !s || (await changedLocally(rel, s));
         const rChanged = !s || rev(r) !== s.remoteRev || r.id !== s.remoteId;
         if (!s) {
-          const data = await adapter.readBinary(full(rel));
-          const remoteData = await drive.download(r.id);
-          const a = new Uint8Array(data), b = new Uint8Array(remoteData);
-          if (a.length !== b.length || a.some((x, i) => x !== b[i])) {
-            await write(rel, remoteData); // first run: adopt the setup already in Drive
+          const { differs, data } = await differsFromDrive(rel, await adapter.readBinary(full(rel)), r);
+          if (differs) {
+            await write(rel, data ?? (await download(rel, r.id))); // first run: adopt the setup already in Drive
             res.downloaded++;
           }
           await record(rel, r);
@@ -240,7 +291,7 @@ export async function runConfigSync(
           await record(rel, await upload(rel, await adapter.readBinary(full(rel)), r.id));
           res.uploaded++;
         } else if (rChanged) {
-          await write(rel, await drive.download(r.id));
+          await write(rel, await download(rel, r.id));
           await record(rel, r);
           res.downloaded++;
         }
@@ -260,7 +311,7 @@ export async function runConfigSync(
           delete state[rel];
           res.deleted++;
         } else {
-          await write(rel, await drive.download(r.id));
+          await write(rel, await download(rel, r.id));
           await record(rel, r);
           res.downloaded++;
         }
@@ -271,5 +322,6 @@ export async function runConfigSync(
       res.errors.push(`${configDir}/${rel}: ${(e as Error).message}`);
     }
   }
+  hooks.progress?.(paths.length, paths.length);
   return res;
 }

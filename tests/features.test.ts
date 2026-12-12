@@ -4,6 +4,8 @@ import { Platform, TFile } from 'obsidian';
 import { runSync, SyncState } from '../src/sync';
 import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, runConfigSync } from '../src/config-sync';
 import { isSharedDrivePath, withAllDrives } from '../src/drive';
+import { SyncProgress } from '../src/progress';
+import { md5 } from '@noble/hashes/legacy.js';
 
 // These tests cover the desktop/iOS code path; Android transfers are covered in transfer.test.ts.
 (Platform as { isAndroidApp: boolean }).isAndroidApp = false;
@@ -63,10 +65,11 @@ function fakeDrive(initial: Record<string, string>) {
   let n = 0;
   const files = new Map<string, { id: string; bytes: Uint8Array; v: number }>();
   for (const [k, v] of Object.entries(initial)) files.set(k, { id: `f${++n}`, bytes: enc(v), v: 1 });
-  const calls = { uploads: [] as string[], trashed: [] as string[] };
+  const calls = { uploads: [] as string[], trashed: [] as string[], downloads: [] as string[] };
+  const md5Hex = (b: Uint8Array) => Array.from(md5(b), (x) => x.toString(16).padStart(2, '0')).join('');
   const meta = (path: string) => {
     const f = files.get(path)!;
-    return { id: f.id, name: path.split('/').pop()!, mimeType: 'text/plain', md5Checksum: `${f.id}v${f.v}`, modifiedTime: '', size: String(f.bytes.length) };
+    return { id: f.id, name: path.split('/').pop()!, mimeType: 'text/plain', md5Checksum: md5Hex(f.bytes), modifiedTime: '', size: String(f.bytes.length) };
   };
   const byId = (id: string) => [...files.entries()].find(([, f]) => f.id === id)!;
   const drive = {
@@ -92,7 +95,7 @@ function fakeDrive(initial: Record<string, string>) {
       }
       return { files: out, folders, warnings: [] };
     },
-    download: async (id: string) => byId(id)[1].bytes.slice().buffer,
+    download: async (id: string) => { const [path, f] = byId(id); calls.downloads.push(path); return f.bytes.slice().buffer; },
     getFile: async (id: string) => meta(byId(id)[0]),
     createFile: async (name: string, parent: string, data: ArrayBuffer) => {
       const path = `${parent}/${name}`;
@@ -257,6 +260,60 @@ test('settings sync: a new device adopts Drive\'s setup without leaking GSync\'s
   assert.equal(r4.uploaded + r4.downloaded + r4.deleted, 0);
   assert.equal(d.calls.uploads.length, before);
   assert.equal(r4.needsRestart, false);
+});
+
+test('settings sync: first run compares by MD5, so files that already match are not downloaded', async () => {
+  const v = fakeVault({
+    '.obsidian/app.json': '{"a":1}',
+    '.obsidian/themes/Minimal/theme.css': 'same theme',
+    '.obsidian/snippets/wide.css': 'same snippet',
+  });
+  const d = fakeDrive({
+    'Notes/.obsidian/app.json': '{"a":2}',
+    'Notes/.obsidian/themes/Minimal/theme.css': 'same theme',
+    'Notes/.obsidian/snippets/wide.css': 'same snippet',
+  });
+  const state: SyncState = {};
+  const r = await runConfigSync(v.app as any, d.drive as any, { ...DEFAULT_CONFIG_SYNC, enabled: true }, 'Notes', state, { propagateDeletes: true, maxBytes: 0 });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.downloaded, 1);
+  assert.deepEqual(d.calls.downloads, ['Notes/.obsidian/app.json'], 'only the file that differs is fetched');
+  assert.equal(v.text('.obsidian/app.json'), '{"a":2}');
+  assert.ok(state['themes/Minimal/theme.css'] && state['snippets/wide.css'], 'matching files are recorded');
+});
+
+test('settings sync reports progress, saves state as it goes, and lists files over the size limit', async () => {
+  const initial: Record<string, string> = { 'Notes/.obsidian/plugins/big/main.js': 'x'.repeat(50) };
+  for (let i = 0; i < 25; i++) initial[`Notes/.obsidian/snippets/s${String(i).padStart(2, '0')}.css`] = `snippet ${i}`;
+  const v = fakeVault({});
+  const d = fakeDrive(initial);
+  const state: SyncState = {};
+  const seen: [number, number][] = [];
+  const transfers: string[] = [];
+  const saved: number[] = [];
+  const r = await runConfigSync(v.app as any, d.drive as any, { ...DEFAULT_CONFIG_SYNC, enabled: true }, 'Notes', state, { propagateDeletes: true, maxBytes: 40 }, {
+    progress: (done, total) => seen.push([done, total]),
+    transfer: (p) => transfers.push(`${p.phase} ${p.path}`),
+    checkpoint: async () => { saved.push(Object.keys(state).length); },
+  });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.downloaded, 25);
+  assert.deepEqual(r.skipped, ['.obsidian/plugins/big/main.js'], 'a skipped file is reported, with its path');
+  assert.deepEqual(seen[0], [0, 26]);
+  assert.deepEqual(seen[seen.length - 1], [26, 26], 'progress ends with everything checked');
+  assert.ok(transfers.includes('download .obsidian/snippets/s00.css'));
+  assert.ok(saved.length >= 2 && saved[0] >= 10, 'state is saved during the run, not only at the end');
+});
+
+test('progress text names settings sync separately from note sync', () => {
+  const p = new SyncProgress(() => 0);
+  p.files(120, 120);
+  assert.equal(p.text(), 'GSync: 120/120 files checked');
+  p.settings(0, 0);
+  assert.equal(p.text(), 'GSync: checking settings and plugins…');
+  p.settings(3, 40);
+  p.transfer({ phase: 'download', path: '.obsidian/themes/Minimal/theme.css' });
+  assert.equal(p.text(), 'GSync: settings and plugins 3/40 files checked\n↓ Downloading: .obsidian/themes/Minimal/theme.css');
 });
 
 // ---- Shared Drives ---------------------------------------------------------

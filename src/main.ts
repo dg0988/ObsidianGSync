@@ -317,14 +317,24 @@ export default class GSyncPlugin extends Plugin {
         if (job.id === "main" && s.configSync.enabled) {
           if (!access.canEdit) total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
           else {
+            this.activeProgress?.settings(0, 0);
+            this.renderProgress(true, !quiet);
             const c = await runConfigSync(this.app, this.drive, s.configSync, rootId, this.configState, {
               propagateDeletes: s.propagateDeletes,
               maxBytes: Math.max(0, s.maxFileSizeMB) * 1024 * 1024,
+            }, {
+              checkpoint: () => this.saveAll(),
+              progress: (done: number, count: number) => {
+                this.activeProgress?.settings(done, count);
+                this.renderProgress(done === count, !quiet);
+              },
+              transfer: hooks.transfer,
             });
             total.uploaded += c.uploaded;
             total.downloaded += c.downloaded;
             total.deletedRemote += c.deleted;
             total.errors.push(...c.errors);
+            total.skipped.push(...c.skipped);
             total.needsRestart ||= c.needsRestart;
           }
         }
