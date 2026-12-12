@@ -304,7 +304,7 @@ GSync remembers what each file looked like on both sides at the last sync:
 | "The last sync didn't finish…" | Obsidian closed or crashed mid-sync. Progress was saved; tap **Sync now** to resume. |
 | Obsidian crashes during the first mobile sync | Lower **Transfer chunk size** to 4 or 1, and leave the app on one note until the sync finishes. |
 | "Incomplete staged file" on Android | Update GSync: devices that can't append to files are handled since 1.1.2. If it still appears, please [open an issue](https://github.com/dg0988/ObsidianGSync/issues) with the full message. |
-| "Folders in Shared Drives need the GSync Teams add-on" | Install and activate the GSync Teams add-on. Folders shared with you in My Drive work without it. |
+| "Folders in Shared Drives need the GSync Teams add-on" | Install and activate the GSync Teams add-on (the **Get GSync Teams** link next to the message opens its page). Folders shared with you in My Drive work without it. |
 | `Shared drive "…" not found` | Use the Shared Drive's exact name after `Shared drives/`, and check that your account is a member. |
 | "(local edit …)" files appear | That folder is view-only for you. Ask the folder's owner for Editor access, or move your changes to a folder you own. |
 | "Restart Obsidian to apply them" | Settings sync brought new settings or plugins. Restart Obsidian. |

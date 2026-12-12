@@ -4,6 +4,7 @@ import { DEFAULT_REDIRECT } from "./auth";
 import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
 import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 import { isSharedDrivePath } from "./drive";
+import { appendTeamsLink, TEAMS_NEEDED } from "./teams-offer";
 
 /** An extra vault folder synced with its own Drive folder. */
 export interface FolderPair {
@@ -178,12 +179,15 @@ export class GSyncSettingTab extends PluginSettingTab {
     this.addAccessButton(main, s.remoteFolder);
 
     new Setting(containerEl).setName("More folders").setHeading();
-    new Setting(containerEl).setDesc(
+    const moreDesc = createFragment();
+    moreDesc.appendText(
       'Sync a vault folder with a different Drive folder, e.g. vault "Work" with a folder your team shares. ' +
         "The whole-vault folder above leaves these vault folders alone. " +
         "For a folder shared with you or under Computers, paste its drive.google.com link. " +
         'Folders in Shared Drives ("Shared drives/<drive name>/<folder>") need the GSync Teams add-on.'
     );
+    appendTeamsLink(moreDesc, this.plugin.teamsOffer());
+    new Setting(containerEl).setDesc(moreDesc);
     for (const pair of s.pairs) {
       const row = new Setting(containerEl)
         .setName(pair.local ? `Vault folder: ${pair.local}` : "New folder pair")
@@ -317,11 +321,13 @@ export class GSyncSettingTab extends PluginSettingTab {
     const access = this.plugin.access.get(pairId);
     const notes: string[] = [];
     if (access && !access.canEdit) notes.push("View only: Drive changes download here; edits on this device stay local.");
-    if (isSharedDrivePath(remote) && !this.plugin.isTeams()) notes.push("Folders in Shared Drives need the GSync Teams add-on.");
+    const needsTeams = isSharedDrivePath(remote) && !this.plugin.isTeams();
+    if (needsTeams) notes.push(TEAMS_NEEDED);
     for (const n of notes) {
       if (frag.childNodes.length) frag.createEl("br");
       frag.appendText(n);
     }
+    if (needsTeams) appendTeamsLink(frag, this.plugin.teamsOffer());
     return frag;
   }
 
