@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Platform, TFile } from 'obsidian';
 import { runSync, SyncState } from '../src/sync';
-import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, runConfigSync } from '../src/config-sync';
+import { configCategory, DEFAULT_CONFIG_SYNC, mergePluginLists, localPlugins, notSyncedReason, runConfigSync } from '../src/config-sync';
+import { reportSections, settingsNeedAttention, settingsSummary } from '../src/sync-report';
 import { isSharedDrivePath, withAllDrives } from '../src/drive';
 import { SyncProgress } from '../src/progress';
 import { md5 } from '@noble/hashes/legacy.js';
@@ -299,10 +300,73 @@ test('settings sync reports progress, saves state as it goes, and lists files ov
   assert.deepEqual(r.errors, []);
   assert.equal(r.downloaded, 25);
   assert.deepEqual(r.skipped, ['.obsidian/plugins/big/main.js'], 'a skipped file is reported, with its path');
+  assert.deepEqual(r.items.find((i) => i.outcome === 'skipped'), { path: '.obsidian/plugins/big/main.js', outcome: 'skipped', reason: '0.0 MB, over the 0 MB file size limit' });
+  assert.equal(r.checked, 26);
   assert.deepEqual(seen[0], [0, 26]);
   assert.deepEqual(seen[seen.length - 1], [26, 26], 'progress ends with everything checked');
   assert.ok(transfers.includes('download .obsidian/snippets/s00.css'));
   assert.ok(saved.length >= 2 && saved[0] >= 10, 'state is saved during the run, not only at the end');
+});
+
+test('themes, snippets and every plugin are in scope; only GSync, the separate list and turned-off options leave things out', () => {
+  const cfg = { ...DEFAULT_CONFIG_SYNC, enabled: true };
+  for (const rel of ['themes/Minimal/theme.css', 'themes/Minimal/manifest.json', 'snippets/wide.css', 'plugins/hearth/main.js', 'plugins/hearth/styles.css', 'plugins/hearth/data.json'])
+    assert.ok(configCategory(rel, cfg), rel);
+  assert.equal(notSyncedReason('plugins/hearth/main.js', cfg), null);
+  assert.deepEqual(notSyncedReason('plugins/gsync/data.json', cfg), { key: 'plugins/gsync', reason: "GSync's own sign-in data stays on each device" });
+  assert.deepEqual(notSyncedReason('plugins/obsidian-git/main.js', { ...cfg, excludedPlugins: 'obsidian-git' }), { key: 'plugins/obsidian-git', reason: 'listed in "Keep these plugins separate"' });
+  assert.deepEqual(notSyncedReason('snippets/wide.css', { ...cfg, appearance: false }), { key: 'snippets', reason: '"Appearance" is turned off in GSync\'s settings sync options' });
+  assert.deepEqual(notSyncedReason('workspace.json', cfg), { key: 'workspace.json', reason: 'window layout stays on each device' });
+  assert.equal(notSyncedReason('plugins/x/.git/HEAD', cfg), null, 'hidden files are not worth reporting');
+});
+
+test('settings sync report: what synced, what was skipped and why, what failed, and what the settings leave out', async () => {
+  const v = fakeVault({ '.obsidian/plugins/gsync/data.json': '{}', '.obsidian/workspace.json': 'layout' });
+  const d = fakeDrive({
+    'Notes/.obsidian/themes/Minimal/theme.css': 'theme',
+    'Notes/.obsidian/plugins/hearth/main.js': 'x'.repeat(60),
+    'Notes/.obsidian/plugins/obsidian-git/main.js': 'git',
+    'Notes/.obsidian/snippets/broken.css': 'snip',
+  });
+  const realDownload = d.drive.download;
+  d.drive.download = async (id: string) => {
+    if ([...d.files.entries()].find(([, f]) => f.id === id)![0].endsWith('broken.css')) throw new Error('HTTP 500');
+    return realDownload(id);
+  };
+  const cfg = { ...DEFAULT_CONFIG_SYNC, enabled: true, excludedPlugins: 'obsidian-git' };
+  const r = await runConfigSync(v.app as any, d.drive as any, cfg, 'Notes', {}, { propagateDeletes: true, maxBytes: 50 });
+  assert.deepEqual(r.items, [
+    { path: '.obsidian/plugins/gsync', outcome: 'not synced', reason: "GSync's own sign-in data stays on each device" },
+    { path: '.obsidian/plugins/obsidian-git', outcome: 'not synced', reason: 'listed in "Keep these plugins separate"' },
+    { path: '.obsidian/workspace.json', outcome: 'not synced', reason: 'window layout stays on each device' },
+    { path: '.obsidian/plugins/hearth/main.js', outcome: 'skipped', reason: '0.0 MB, over the 0 MB file size limit' },
+    { path: '.obsidian/snippets/broken.css', outcome: 'failed', reason: 'HTTP 500' },
+    { path: '.obsidian/themes/Minimal/theme.css', outcome: 'downloaded' },
+  ]);
+  assert.equal(settingsSummary(r), 'GSync: settings and plugins finished. 3 files checked, ↓1, 1 skipped, 1 failed.');
+  assert.ok(settingsNeedAttention(r));
+  const sections = reportSections({ finishedAt: new Date(0), notes: { skipped: [], errors: [] }, settings: r });
+  assert.deepEqual(sections.map((x) => x.title), [
+    'Settings and plugins: failed',
+    'Settings and plugins: skipped',
+    'Settings and plugins: synced',
+    'Settings and plugins: not synced by your settings',
+  ]);
+  assert.deepEqual(sections[2].lines, ['downloaded: .obsidian/themes/Minimal/theme.css']);
+});
+
+test('sync report says when settings sync did not run, and when it found nothing to do', () => {
+  const notRun = reportSections({ finishedAt: new Date(0), notes: { skipped: ['big.mp4'], errors: [] }, settings: null, settingsNotRun: "Didn't run: the whole-vault Drive folder is view-only for you." });
+  assert.deepEqual(notRun, [
+    { title: 'Settings and plugins', lines: ["Didn't run: the whole-vault Drive folder is view-only for you."] },
+    { title: 'Notes: skipped (over the file size limit)', lines: ['big.mp4'] },
+  ]);
+  const quiet = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], skipped: [], items: [], checked: 12, needsRestart: false };
+  assert.deepEqual(reportSections({ finishedAt: new Date(0), notes: { skipped: [], errors: [] }, settings: quiet }), [
+    { title: 'Settings and plugins', lines: ['Up to date. 12 files checked.'] },
+  ]);
+  assert.equal(settingsSummary(quiet), 'GSync: settings and plugins finished. 12 files checked.');
+  assert.equal(settingsNeedAttention(quiet), false);
 });
 
 test('progress text names settings sync separately from note sync', () => {

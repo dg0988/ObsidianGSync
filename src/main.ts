@@ -1,11 +1,12 @@
 import { SyncProgress } from "./progress";
-import { Notice, ObsidianProtocolData, Platform, Plugin } from "obsidian";
+import { App, Modal, Notice, ObsidianProtocolData, Platform, Plugin } from "obsidian";
 import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignIn, PROTOCOL_ACTION, refreshAccessToken } from "./auth";
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
 import { runSync, SyncResult, SyncScope, SyncState, underPrefix } from "./sync";
-import { DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
+import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
+import { reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
 import { appendTeamsLink, isTeamsInstalled, TEAMS_NEEDED, TeamsOffer, teamsOffer } from "./teams-offer";
 
@@ -19,6 +20,34 @@ interface PluginData {
   configState?: SyncState;
   syncInProgress?: boolean;
   pendingAuth?: PendingAuth | null;
+}
+
+type SyncTotal = SyncResult & { needsRestart: boolean; needsTeams: boolean; settings: ConfigSyncResult | null; settingsNotRun?: string };
+
+/** "Show last sync report": what synced, what was skipped and why, and what failed. */
+class SyncReportModal extends Modal {
+  constructor(app: App, private report: SyncReport | null) {
+    super(app);
+  }
+  onOpen() {
+    const { contentEl } = this;
+    this.setTitle("GSync: last sync report");
+    if (!this.report) {
+      contentEl.createEl("p", { text: "No sync has run since Obsidian started." });
+      return;
+    }
+    contentEl.createEl("p", { text: `Finished ${this.report.finishedAt.toLocaleString()}.` });
+    const sections = reportSections(this.report);
+    if (!sections.length) contentEl.createEl("p", { text: "Nothing was skipped and nothing failed." });
+    for (const sec of sections) {
+      contentEl.createEl("h4", { text: `${sec.title} (${sec.lines.length})` });
+      const ul = contentEl.createEl("ul");
+      for (const l of sec.lines) ul.createEl("li", { text: l });
+    }
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
 }
 
 export default class GSyncPlugin extends Plugin {
@@ -42,6 +71,7 @@ export default class GSyncPlugin extends Plugin {
   private activeProgress: SyncProgress | null = null;
   private progressNotice: Notice | null = null;
   private progressLastPaint = 0;
+  private lastReport: SyncReport | null = null;
   private settingTab!: GSyncSettingTab;
   private drive = new DriveClient(() => this.getAccessToken());
 
@@ -102,6 +132,7 @@ export default class GSyncPlugin extends Plugin {
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.sync(false) });
 
     this.addCommand({ id: "show-sync-progress", name: "Show sync progress", callback: () => this.showSyncProgress() });
+    this.addCommand({ id: "show-last-sync-report", name: "Show last sync report", callback: () => this.showLastReport() });
     this.register(() => this.progressNotice?.hide());
 
     // Google -> callback.html -> obsidian://gsync-auth?code=...&state=...
@@ -226,6 +257,10 @@ export default class GSyncPlugin extends Plugin {
     this.progressNotice = new Notice(this.activeProgress.text(), 0);
   }
 
+  showLastReport() {
+    new SyncReportModal(this.app, this.lastReport).open();
+  }
+
   private renderProgress(force = false, showNotice = false) {
     if (!this.activeProgress) return;
     const now = performance.now();
@@ -252,12 +287,12 @@ export default class GSyncPlugin extends Plugin {
     return problems;
   }
 
-  private async syncAllFolders(quiet: boolean): Promise<SyncResult & { needsRestart: boolean; needsTeams: boolean }> {
+  private async syncAllFolders(quiet: boolean): Promise<SyncTotal> {
     const s = this.settings;
     this.drive.resetCache();
-    const total: SyncResult & { needsRestart: boolean; needsTeams: boolean } = {
+    const total: SyncTotal = {
       uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0,
-      conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false, needsTeams: false,
+      conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false, needsTeams: false, settings: null,
     };
     const add = (r: SyncResult) => {
       total.uploaded += r.uploaded;
@@ -315,7 +350,10 @@ export default class GSyncPlugin extends Plugin {
         this.access.set(job.id, access);
         add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit }));
         if (job.id === "main" && s.configSync.enabled) {
-          if (!access.canEdit) total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
+          if (!access.canEdit) {
+            total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
+            total.settingsNotRun = "Didn't run: the whole-vault Drive folder is view-only for you.";
+          }
           else {
             this.activeProgress?.settings(0, 0);
             this.renderProgress(true, !quiet);
@@ -333,13 +371,13 @@ export default class GSyncPlugin extends Plugin {
             total.uploaded += c.uploaded;
             total.downloaded += c.downloaded;
             total.deletedRemote += c.deleted;
-            total.errors.push(...c.errors);
-            total.skipped.push(...c.skipped);
+            total.settings = c;
             total.needsRestart ||= c.needsRestart;
           }
         }
       } catch (e) {
         total.errors.push(`${job.scope.remotePath || "Drive folder"}: ${(e as Error).message}`);
+        if (job.id === "main" && s.configSync.enabled && !total.settings) total.settingsNotRun = `Didn't finish: ${(e as Error).message}`;
       }
       await this.saveAll();
     }
@@ -367,21 +405,35 @@ export default class GSyncPlugin extends Plugin {
       const r = await this.syncAllFolders(quiet);
       this.syncInProgress = false;
       await this.saveAll();
+      this.lastReport = { finishedAt: new Date(), notes: { skipped: r.skipped, errors: r.errors }, settings: r.settings, settingsNotRun: r.settingsNotRun };
+      const allErrors = [...r.errors, ...(r.settings?.errors ?? [])];
       const parts: string[] = [];
       if (r.uploaded) parts.push(`↑${r.uploaded}`);
       if (r.downloaded) parts.push(`↓${r.downloaded}`);
       if (r.deletedLocal + r.deletedRemote) parts.push(`🗑${r.deletedLocal + r.deletedRemote}`);
       if (r.conflicts.length) parts.push(`⚠ ${r.conflicts.length} conflict(s)`);
       const summary = parts.length ? parts.join(" ") : "up to date";
-      this.setStatus(`GSync: ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${r.errors.length ? "⚠" : "✓"}`);
+      this.setStatus(`GSync: ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${allErrors.length ? "⚠" : "✓"}`);
 
-      if (!quiet || parts.length || r.errors.length) new Notice(`GSync: ${summary}`);
+      if (!quiet || parts.length || allErrors.length) new Notice(`GSync: ${summary}`);
       if (r.conflicts.length) {
         new Notice(`Both sides changed; Drive's version saved as a "(conflict …)" copy:\n${r.conflicts.slice(0, 5).join("\n")}`, 15000);
       }
-      if (r.errors.length) {
-        console.error("[gsync] errors", r.errors);
-        new Notice(`${r.errors.length} file(s) failed to sync. First: ${r.errors[0]}`, 15000);
+      if (allErrors.length) {
+        console.error("[gsync] errors", allErrors);
+        new Notice(`${allErrors.length} file(s) failed to sync. First: ${allErrors[0]}`, 15000);
+      }
+      const c = r.settings;
+      if (c && (!quiet || c.items.some((i) => i.outcome !== "not synced"))) {
+        // Says that settings sync has finished, what it did, and where to see the details.
+        const msg = createFragment();
+        msg.appendText(settingsSummary(c) + " ");
+        const link = msg.createEl("a", { text: "Show details", href: "#" });
+        link.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          this.showLastReport();
+        });
+        new Notice(msg, settingsNeedAttention(c) ? 0 : 10000);
       }
       // Only on a sync the user started, so auto-sync never repeats it.
       const offer = this.teamsOffer();

@@ -75,6 +75,42 @@ export function configCategory(rel: string, cfg: ConfigSyncSettings): ConfigCate
   return cat && cfg[cat] ? cat : null;
 }
 
+const CATEGORY_NAMES: Record<ConfigCategory, string> = {
+  core: "Core settings and hotkeys",
+  appearance: "Appearance",
+  pluginList: "Enabled plugins list",
+  plugins: "Installed plugins",
+};
+
+/**
+ * Why a config path is left out on purpose, for the sync report, keyed by what to show: a plugin
+ * folder ("plugins/obsidian-git") or a file. Null for paths that sync, and for hidden or system
+ * files nobody needs to hear about.
+ */
+export function notSyncedReason(rel: string, cfg: ConfigSyncSettings): { key: string; reason: string } | null {
+  const parts = rel.split("/");
+  if (parts.some((p) => !p || p.startsWith(".") || p === "node_modules")) return null;
+  const name = parts[parts.length - 1];
+  if (name === "desktop.ini" || name === "Thumbs.db") return null;
+  if (parts.length === 1 && NEVER_SYNC_FILES.has(name)) return { key: rel, reason: "window layout stays on each device" };
+  if (parts[0] === "plugins" && parts.length >= 3) {
+    const key = `plugins/${parts[1]}`;
+    if (ALWAYS_LOCAL_PLUGINS.includes(parts[1])) return { key, reason: "GSync's own sign-in data stays on each device" };
+    if (parsePluginList(cfg.excludedPlugins).includes(parts[1])) return { key, reason: 'listed in "Keep these plugins separate"' };
+  }
+  const cat: ConfigCategory | null =
+    parts.length === 1
+      ? name === "appearance.json" ? "appearance" : name === "community-plugins.json" ? "pluginList" : name.endsWith(".json") ? "core" : null
+      : parts[0] === "themes" || parts[0] === "snippets" ? "appearance"
+      : parts[0] === "plugins" && parts.length >= 3 ? "plugins"
+      : null;
+  if (cat && !cfg[cat]) {
+    const key = cat === "plugins" ? `plugins/${parts[1]}` : parts[0] === "themes" || parts[0] === "snippets" ? parts[0] : rel;
+    return { key, reason: `"${CATEGORY_NAMES[cat]}" is turned off in GSync's settings sync options` };
+  }
+  return null;
+}
+
 function parseIds(text: string): string[] | null {
   try {
     const v: unknown = JSON.parse(text);
@@ -98,6 +134,14 @@ function sameSet(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((x) => b.includes(x));
 }
 
+/** What happened to one file (or plugin folder) in the config folder, for the sync report. */
+export interface ConfigReportItem {
+  /** Full vault path, e.g. ".obsidian/themes/Minimal/theme.css" or ".obsidian/plugins/obsidian-git". */
+  path: string;
+  outcome: "downloaded" | "uploaded" | "deleted here" | "moved to Drive trash" | "skipped" | "failed" | "not synced";
+  reason?: string;
+}
+
 export interface ConfigSyncResult {
   uploaded: number;
   downloaded: number;
@@ -105,6 +149,10 @@ export interface ConfigSyncResult {
   errors: string[];
   /** Config files skipped because they are over the size limit (full vault paths). */
   skipped: string[];
+  /** Every file that moved, was skipped or failed, plus what the settings leave out on purpose. */
+  items: ConfigReportItem[];
+  /** How many config files were checked. */
+  checked: number;
   /** True when something arrived from Drive that needs an Obsidian restart. */
   needsRestart: boolean;
 }
@@ -171,14 +219,24 @@ export async function runConfigSync(
 ): Promise<ConfigSyncResult> {
   const adapter = app.vault.adapter;
   const configDir = app.vault.configDir;
-  const res: ConfigSyncResult = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], skipped: [], needsRestart: false };
+  const res: ConfigSyncResult = { uploaded: 0, downloaded: 0, deleted: 0, errors: [], skipped: [], items: [], checked: 0, needsRestart: false };
   const rootId = await drive.ensureChildFolder(mainRootId, configDir);
   const tree = await drive.listTree(rootId);
-  const local = new Set((await listLocal(adapter, configDir)).filter((rel) => configCategory(rel, cfg)));
+  const allLocal = await listLocal(adapter, configDir);
+  const local = new Set(allLocal.filter((rel) => configCategory(rel, cfg)));
   const remote = new Map([...tree.files].filter(([rel]) => configCategory(rel, cfg)));
   const keepLocal = localPlugins(cfg);
 
   const full = (rel: string) => `${configDir}/${rel}`;
+  const note = (rel: string, outcome: ConfigReportItem["outcome"], reason?: string) =>
+    res.items.push(reason ? { path: full(rel), outcome, reason } : { path: full(rel), outcome });
+  // What the settings leave out on purpose, once per plugin folder or file.
+  const leftOut = new Map<string, string>();
+  for (const rel of new Set([...allLocal, ...tree.files.keys()])) {
+    const why = configCategory(rel, cfg) ? null : notSyncedReason(rel, cfg);
+    if (why && !leftOut.has(why.key)) leftOut.set(why.key, why.reason);
+  }
+  for (const [key, reason] of [...leftOut].sort(([a], [b]) => a.localeCompare(b))) note(key, "not synced", reason);
   const record = async (rel: string, r: RemoteFile) => {
     const st = await adapter.stat(full(rel));
     if (st) state[rel] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
@@ -247,7 +305,11 @@ export async function runConfigSync(
     if (!R || !sameSet(R, forDrive)) {
       updated = await upload(rel, enc.encode(JSON.stringify(forDrive, null, 2)).buffer, r?.id);
       res.uploaded++;
-    } else if (fromDrive) res.downloaded++;
+      note(rel, "uploaded");
+    } else if (fromDrive) {
+      res.downloaded++;
+      note(rel, "downloaded");
+    }
     if (updated) await record(rel, updated);
   };
 
@@ -265,12 +327,15 @@ export async function runConfigSync(
     }
     try {
       if (!configCategory(rel, cfg)) continue;
+      res.checked++;
       const hasLocal = local.has(rel);
       const r = remote.get(rel);
       const s = state[rel];
       const st = hasLocal ? await adapter.stat(full(rel)) : null;
       if (opts.maxBytes > 0 && ((st && st.size > opts.maxBytes) || (r && Number(r.size ?? 0) > opts.maxBytes))) {
         res.skipped.push(full(rel));
+        const size = Math.max(st?.size ?? 0, Number(r?.size ?? 0));
+        note(rel, "skipped", `${(size / 1048576).toFixed(1)} MB, over the ${(opts.maxBytes / 1048576).toFixed(0)} MB file size limit`);
         continue;
       }
       if (rel === "community-plugins.json") {
@@ -285,15 +350,18 @@ export async function runConfigSync(
           if (differs) {
             await write(rel, data ?? (await download(rel, r.id))); // first run: adopt the setup already in Drive
             res.downloaded++;
+            note(rel, "downloaded");
           }
           await record(rel, r);
         } else if (lChanged) {
           await record(rel, await upload(rel, await adapter.readBinary(full(rel)), r.id));
           res.uploaded++;
+          note(rel, "uploaded");
         } else if (rChanged) {
           await write(rel, await download(rel, r.id));
           await record(rel, r);
           res.downloaded++;
+          note(rel, "downloaded");
         }
       } else if (hasLocal) {
         if (s && opts.propagateDeletes && !(await changedLocally(rel, s))) {
@@ -301,25 +369,30 @@ export async function runConfigSync(
           delete state[rel];
           res.deleted++;
           res.needsRestart = true;
+          note(rel, "deleted here", "removed on another device");
         } else {
           await record(rel, await upload(rel, await adapter.readBinary(full(rel))));
           res.uploaded++;
+          note(rel, "uploaded");
         }
       } else if (r) {
         if (s && opts.propagateDeletes && rev(r) === s.remoteRev) {
           await drive.trash(r.id); // removed on this device
           delete state[rel];
           res.deleted++;
+          note(rel, "moved to Drive trash", "removed on this device");
         } else {
           await write(rel, await download(rel, r.id));
           await record(rel, r);
           res.downloaded++;
+          note(rel, "downloaded");
         }
       } else {
         delete state[rel];
       }
     } catch (e) {
       res.errors.push(`${configDir}/${rel}: ${(e as Error).message}`);
+      note(rel, "failed", (e as Error).message);
     }
   }
   hooks.progress?.(paths.length, paths.length);
