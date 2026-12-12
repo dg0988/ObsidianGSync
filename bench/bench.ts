@@ -98,16 +98,19 @@ async function main() {
   };
   /** A sync whose time is recorded in `into`; the counts of its last run are shown next to the step. */
   const timed = async (into: number[], dev: typeof a, state: SyncState): Promise<SyncResult> => {
+    const before = stats.requests;
     const { ms, r } = await sync(dev, state);
+    requestsOf.set(into, stats.requests - before);
     into.push(ms);
     lastOf.set(into, r);
     return r;
   };
   const lastOf = new Map<number[], SyncResult>();
+  const requestsOf = new Map<number[], number>();
   const results: { step: string; ms: number[]; moved: string }[] = [];
   const record = (step: string, ms: number[]) => {
     const last = lastOf.get(ms);
-    const moved = last ? `up ${last.uploaded}, down ${last.downloaded}, deleted in Drive ${last.deletedRemote}, deleted here ${last.deletedLocal}` : '';
+    const moved = last ? `${requestsOf.get(ms)} Drive requests, up ${last.uploaded}, down ${last.downloaded}, deleted in Drive ${last.deletedRemote}, deleted here ${last.deletedLocal}` : '';
     results.push({ step, ms, moved });
     console.log(`  ${step.padEnd(36)} ${fmt(median(ms)).padStart(8)}   (runs: ${ms.map(fmt).join(', ')}; last run ${moved})`);
   };
