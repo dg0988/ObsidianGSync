@@ -1,6 +1,7 @@
 import { requestUrl, RequestUrlResponse } from "obsidian";
 
-import { downloadChunks, uploadChunks, BinarySource, ByteProgress } from "./drive-transfer";
+import { downloadChunks, uploadChunks, BinarySource, ByteProgress, UploadTarget } from "./drive-transfer";
+import { withModifiedTime } from "./modified-time";
 import { DRIVE_FILE_FIELDS as FIELDS } from "./remote-metadata";
 
 const API = "https://www.googleapis.com/drive/v3";
@@ -44,6 +45,23 @@ function q(s: string): string {
 }
 
 const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+
+/** A multipart/related body: JSON metadata first, then the file bytes. */
+function multipartBody(metadata: object, data: ArrayBuffer): { contentType: string; body: ArrayBuffer } {
+  const boundary = "gsync-" + Math.random().toString(36).slice(2);
+  const enc = new TextEncoder();
+  const head = enc.encode(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
+      JSON.stringify(metadata) +
+      `\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
+  );
+  const tail = enc.encode(`\r\n--${boundary}--`);
+  const body = new Uint8Array(head.length + data.byteLength + tail.length);
+  body.set(head, 0);
+  body.set(new Uint8Array(data), head.length);
+  body.set(tail, head.length + data.byteLength);
+  return { contentType: `multipart/related; boundary=${boundary}`, body: body.buffer };
+}
 
 /** Folder name that marks a path as living in a Shared Drive: "Shared drives/<drive>/<path>". */
 export const SHARED_DRIVES = "shared drives";
@@ -331,7 +349,7 @@ export class DriveClient {
     return downloadChunks((url, options) => this.req(url, options), file, onProgress, chunkSize);
   }
 
-  uploadChunks(size: number, chunks: BinarySource, target: { name: string; parentId: string } | { id: string }, onProgress?: ByteProgress, chunkSize?: number): Promise<RemoteFile> {
+  uploadChunks(size: number, chunks: BinarySource, target: UploadTarget, onProgress?: ByteProgress, chunkSize?: number): Promise<RemoteFile> {
     return uploadChunks((url, options) => this.req(url, options), size, chunks, target, onProgress, chunkSize);
   }
 
@@ -344,32 +362,35 @@ export class DriveClient {
     return r.arrayBuffer;
   }
 
-  async createFile(name: string, parentId: string, data: ArrayBuffer): Promise<RemoteFile> {
-    const boundary = "gsync-" + Math.random().toString(36).slice(2);
-    const enc = new TextEncoder();
-    const head = enc.encode(
-      `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
-        JSON.stringify({ name, parents: [parentId] }) +
-        `\r\n--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
-    );
-    const tail = enc.encode(`\r\n--${boundary}--`);
-    const body = new Uint8Array(head.length + data.byteLength + tail.length);
-    body.set(head, 0);
-    body.set(new Uint8Array(data), head.length);
-    body.set(tail, head.length + data.byteLength);
+  /**
+   * Upload a new file. `modifiedTime` (RFC 3339) is the local file's modified time, so Drive
+   * and the other devices see when the note was last edited, not when it was uploaded.
+   */
+  async createFile(name: string, parentId: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> {
+    const { contentType, body } = multipartBody(withModifiedTime({ name, parents: [parentId] }, modifiedTime), data);
     const r = await this.req(`${UPLOAD}/files?uploadType=multipart&fields=${FIELDS}`, {
       method: "POST",
-      contentType: `multipart/related; boundary=${boundary}`,
-      body: body.buffer,
+      contentType,
+      body,
     });
     return r.json as RemoteFile;
   }
 
-  async updateFile(id: string, data: ArrayBuffer): Promise<RemoteFile> {
-    const r = await this.req(`${UPLOAD}/files/${id}?uploadType=media&fields=${FIELDS}`, {
+  /** Replace a file's contents. With `modifiedTime`, Drive also keeps the local modified time. */
+  async updateFile(id: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> {
+    if (!modifiedTime) {
+      const r = await this.req(`${UPLOAD}/files/${id}?uploadType=media&fields=${FIELDS}`, {
+        method: "PATCH",
+        contentType: "application/octet-stream",
+        body: data,
+      });
+      return r.json as RemoteFile;
+    }
+    const { contentType, body } = multipartBody({ modifiedTime }, data);
+    const r = await this.req(`${UPLOAD}/files/${id}?uploadType=multipart&fields=${FIELDS}`, {
       method: "PATCH",
-      contentType: "application/octet-stream",
-      body: data,
+      contentType,
+      body,
     });
     return r.json as RemoteFile;
   }

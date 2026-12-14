@@ -291,12 +291,13 @@ export default class GSyncPlugin extends Plugin {
     const s = this.settings;
     this.drive.resetCache();
     const total: SyncTotal = {
-      uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0,
+      uploaded: 0, downloaded: 0, retimed: 0, deletedLocal: 0, deletedRemote: 0,
       conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [], needsRestart: false, needsTeams: false, settings: null,
     };
     const add = (r: SyncResult) => {
       total.uploaded += r.uploaded;
       total.downloaded += r.downloaded;
+      total.retimed += r.retimed;
       total.deletedLocal += r.deletedLocal;
       total.deletedRemote += r.deletedRemote;
       for (const k of ["conflicts", "errors", "warnings", "skipped", "readOnlyKept"] as const) total[k].push(...r[k]);
@@ -410,6 +411,7 @@ export default class GSyncPlugin extends Plugin {
       const parts: string[] = [];
       if (r.uploaded) parts.push(`↑${r.uploaded}`);
       if (r.downloaded) parts.push(`↓${r.downloaded}`);
+      if (r.retimed) parts.push(`🕒${r.retimed}`);
       if (r.deletedLocal + r.deletedRemote) parts.push(`🗑${r.deletedLocal + r.deletedRemote}`);
       if (r.conflicts.length) parts.push(`⚠ ${r.conflicts.length} conflict(s)`);
       const summary = parts.length ? parts.join(" ") : "up to date";

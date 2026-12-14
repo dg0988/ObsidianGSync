@@ -7,6 +7,7 @@ import { transferChunkBytes } from "./transfer-settings";
 import { assertLocalUnchanged, sameStat, Snapshot } from "./local-files";
 import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
+import { driveTimeToMs, msToDriveTime } from "./modified-time";
 
 /** What both sides looked like the last time this path was in sync. */
 export interface SyncRecord {
@@ -14,12 +15,19 @@ export interface SyncRecord {
   remoteRev: string;
   localMtime: number;
   localSize: number;
+  /**
+   * Drive's modifiedTime at that moment. Lets a later sync see that only the time changed
+   * (same bytes, so the same md5). Missing in records saved by older versions.
+   */
+  remoteTime?: string;
 }
 export type SyncState = Record<string, SyncRecord>;
 
 export interface SyncResult {
   uploaded: number;
   downloaded: number;
+  /** Files whose contents matched Drive and only took Drive's modified time. */
+  retimed: number;
   deletedLocal: number;
   deletedRemote: number;
   conflicts: string[];
@@ -52,6 +60,15 @@ export interface SyncHooks {
 }
 
 const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
+
+/**
+ * Files above this size keep their local time when only Drive's time changed: setting the time
+ * means reading and rewriting the whole file, which is not worth it for large media.
+ */
+export const RETIME_MAX_BYTES = 32 * 1024 * 1024;
+
+/** How far a file's time may differ from the time we just set and still count as ours. */
+export const RETIME_TIME_SLACK_MS = 2000;
 
 function parseExcludes(raw: string): string[] {
   return raw
@@ -117,7 +134,7 @@ export async function runSync(
   scope: SyncScope = { localPrefix: "", remotePath: settings.remoteFolder, otherPrefixes: [], readOnly: false }
 ): Promise<SyncResult> {
   const vault = app.vault;
-  const res: SyncResult = { uploaded: 0, downloaded: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
+  const res: SyncResult = { uploaded: 0, downloaded: 0, retimed: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
   const prefix = scope.localPrefix.replace(/^\/+|\/+$/g, "");
   const inScope = (path: string) => underPrefix(path, prefix) && !scope.otherPrefixes.some((o) => o && underPrefix(path, o));
   /** Vault path -> path inside the Drive folder. */
@@ -155,6 +172,7 @@ export async function runSync(
     if (expected !== undefined && !sameStat(expected, st)) throw new Error("Local file changed before recording sync; retry sync");
     if (!st) return;
     state[path] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
+    if (r.modifiedTime) state[path].remoteTime = r.modifiedTime;
   };
 
   const ensureRemoteParent = async (path: string): Promise<string> => {
@@ -182,20 +200,22 @@ export async function runSync(
     }
   };
 
-  const writeLocal = async (path: string, data: ArrayBuffer) => {
+  /** Write a file. With `mtime`, the file keeps that modified time instead of "now". */
+  const writeLocal = async (path: string, data: ArrayBuffer, mtime?: number) => {
+    const options = mtime === undefined ? undefined : { mtime };
     const existing = vault.getAbstractFileByPath(path);
-    if (existing instanceof TFile) await vault.modifyBinary(existing, data);
+    if (existing instanceof TFile) await vault.modifyBinary(existing, data, options);
     else {
       await ensureLocalParent(path);
-      await vault.createBinary(path, data);
+      await vault.createBinary(path, data, options);
     }
   };
 
-  const uploadNew = async (path: string, data: ArrayBuffer): Promise<RemoteFile> => {
+  const uploadNew = async (path: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> => {
     if (scope.readOnly) throw new Error("Read-only folder: uploads are not allowed");
     const parentId = await ensureRemoteParent(path);
     const name = path.split("/").pop() as string;
-    return drive.createFile(name, parentId, data);
+    return drive.createFile(name, parentId, data, modifiedTime);
   };
 
   const downloading = (path: string, remote: RemoteFile) => {
@@ -208,8 +228,10 @@ export async function runSync(
       hooks.transfer?.({ phase: "download", path });
       const data = await drive.download(remote.id);
       hooks.transfer?.({ phase: "install", path });
-      return writeLocal(path, data);
+      return writeLocal(path, data, driveTimeToMs(remote.modifiedTime));
     }
+    // Android installs the staged copy with adapter.copy, which takes no modified time,
+    // so the file keeps the install time.
     const expected = await vault.adapter.stat(path);
     const staged = await android.stage(downloading(path, remote), () => downloading(path, remote));
     try {
@@ -225,13 +247,19 @@ export async function runSync(
       hooks.transfer?.({ phase: "upload", path });
       const file = vault.getAbstractFileByPath(path);
       if (!(file instanceof TFile)) throw new Error("Local file missing");
+      // Read the time from disk around the read, so the time sent belongs to the bytes sent.
+      const before = await vault.adapter.stat(path);
+      if (!before || before.type !== "file") throw new Error("Local file missing");
       const data = await vault.readBinary(file);
-      return remoteId ? drive.updateFile(remoteId, data) : uploadNew(path, data);
+      await assertLocalUnchanged(vault.adapter, path, before);
+      const modifiedTime = msToDriveTime(before.mtime);
+      return remoteId ? drive.updateFile(remoteId, data, modifiedTime) : uploadNew(path, data, modifiedTime);
     }
     const expected = await vault.adapter.stat(path);
     if (!expected) throw new Error("Local file missing");
-    const target = remoteId ? { id: remoteId } : {
-      name: path.split("/").pop() as string, parentId: await ensureRemoteParent(path),
+    const modifiedTime = msToDriveTime(expected.mtime);
+    const target = remoteId ? { id: remoteId, modifiedTime } : {
+      name: path.split("/").pop() as string, parentId: await ensureRemoteParent(path), modifiedTime,
     };
     await android.assertUnchanged(path, expected);
     const chunkSize = transferChunkBytes(settings.transferChunkSizeMiB);
@@ -241,7 +269,74 @@ export async function runSync(
     return uploaded;
   };
 
-  const localChangedSince = (f: TFile, s: SyncRecord) => f.stat.mtime !== s.localMtime || f.stat.size !== s.localSize;
+  /**
+   * Whether the local file changed since the last sync. Obsidian's cached stat may lag behind
+   * a write (for example right after we set a file's time), so a difference is checked on disk.
+   * Otherwise a lagging cache would look like an edit and be uploaded again and again.
+   */
+  const localChangedSince = async (f: TFile, s: SyncRecord): Promise<boolean> => {
+    if (f.stat.mtime === s.localMtime && f.stat.size === s.localSize) return false;
+    const st = await vault.adapter.stat(f.path);
+    if (!st) return true;
+    return st.mtime !== s.localMtime || st.size !== s.localSize;
+  };
+
+  /** True when any tab (editor, PDF, image ...) shows this file. */
+  const isOpenInEditor = (path: string): boolean => {
+    let open = false;
+    app.workspace?.iterateAllLeaves((leaf) => {
+      const file = (leaf.view as { file?: TFile | null }).file;
+      if (file?.path === path) open = true;
+    });
+    return open;
+  };
+
+  /**
+   * Neither side's bytes changed, but Drive's modified time did (another device uploaded the
+   * same bytes with a new time). Give the local file that time without downloading.
+   * Returns true when the local file was rewritten.
+   */
+  const followRemoteTime = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
+    if (!r.modifiedTime) return false;
+    if (s.remoteTime === r.modifiedTime) return false;
+    const remember = () => { s.remoteTime = r.modifiedTime; return false; };
+    // Records from older versions have no remoteTime. Then we cannot tell whether Drive's time
+    // is newer information or just the upload time, so only remember it.
+    if (s.remoteTime === undefined) return remember();
+    // Android installs files with adapter.copy, which cannot set a time.
+    if (android) return remember();
+    const mtime = driveTimeToMs(r.modifiedTime);
+    if (mtime === undefined) return remember();
+    // An edit made right after the write gets "now" as its time. If Drive's time is that close
+    // to now, the check after the write could not tell the edit apart, so try a later sync.
+    if (Math.abs(mtime - Date.now()) <= RETIME_TIME_SLACK_MS) return false;
+    // Rewriting a note that is open in an editor could disturb typing; try a later sync.
+    if (isOpenInEditor(path)) return false;
+
+    // Use the disk, not Obsidian's cached stat, which may not have seen a fresh edit yet.
+    const expected = await vault.adapter.stat(path);
+    if (!expected || expected.type !== "file") throw new Error("Local file missing");
+    // An edit the cache has not seen yet: leave it (and Drive's time) for the next sync,
+    // which will upload the edit.
+    if (expected.mtime !== s.localMtime || expected.size !== s.localSize) return false;
+    if (expected.mtime === mtime) return remember();
+    if (expected.size > RETIME_MAX_BYTES) return remember();
+
+    const data = await vault.readBinary(l);
+    await assertLocalUnchanged(vault.adapter, path, expected);
+    hooks.transfer?.({ phase: "install", path });
+    await writeLocal(path, data, mtime);
+    // An edit that lands right after the write must not be recorded as "in sync". Such an edit
+    // gets "now" as its time, far from the old time we set; the 2 s slack allows for file
+    // systems that store times coarsely.
+    const written = await vault.adapter.stat(path);
+    if (!written) throw new Error("Local file missing after setting its time; retry sync");
+    const sizeKept = written.size === data.byteLength;
+    const timeKept = Math.abs(written.mtime - mtime) <= RETIME_TIME_SLACK_MS;
+    if (!sizeKept || !timeKept) throw new Error("Local file changed while setting its time; retry sync");
+    await record(path, r, written);
+    return true;
+  };
 
   /** A path that is free both here and in Drive, next to `path`. */
   const freeCopyPath = async (path: string, label: string): Promise<string> => {
@@ -271,9 +366,12 @@ export async function runSync(
 
   const syncReadOnly = async (path: string, l: TFile | undefined, r: RemoteFile | undefined, s: SyncRecord | undefined) => {
     if (l && r) {
-      const lChanged = !s || localChangedSince(l, s);
+      const lChanged = !s || await localChangedSince(l, s);
       const rChanged = !s || rev(r) !== s.remoteRev || r.id !== s.remoteId;
-      if (!lChanged && !rChanged) return;
+      if (!lChanged && !rChanged) {
+        if (s && await followRemoteTime(path, l, r, s)) res.retimed++;
+        return;
+      }
       if (!s && validSha256(r.sha256Checksum) && String(l.stat.size) === r.size) {
         const digest = await hashLocalFile(vault.adapter, path,
           bytes => hooks.transfer?.({ phase: "hash", path, bytes, total: l.stat.size }));
@@ -282,7 +380,7 @@ export async function runSync(
       if (lChanged) await restoreFromDrive(path, l, r);
       else { await downloadLocal(path, r); await record(path, r); res.downloaded++; }
     } else if (l && !r) {
-      if (s && settings.propagateDeletes && !localChangedSince(l, s)) {
+      if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
         await app.fileManager.trashFile(l); // removed in Drive -> remove here
         delete state[path];
         res.deletedLocal++;
@@ -351,12 +449,15 @@ export async function runSync(
     // Keep both: local wins the original name, Drive's version is saved beside it.
     const cPath = conflictPath(path);
     hooks.transfer?.({ phase: "install", path: cPath });
-    await writeLocal(cPath, rd);
+    // The copy is Drive's version, so it keeps Drive's time; the original keeps the local time.
+    // Times that look wrong (see modified-time.ts) are left out, and the file gets "now".
+    const remoteMtime = driveTimeToMs(r.modifiedTime);
+    await writeLocal(cPath, rd, remoteMtime);
     hooks.transfer?.({ phase: "upload", path: cPath });
-    const cRemote = await uploadNew(cPath, rd);
+    const cRemote = await uploadNew(cPath, rd, msToDriveTime(remoteMtime));
     await record(cPath, cRemote);
     hooks.transfer?.({ phase: "upload", path });
-    const updated = await drive.updateFile(r.id, ld);
+    const updated = await drive.updateFile(r.id, ld, msToDriveTime(expected.mtime));
     await record(path, updated);
     res.conflicts.push(path);
   };
@@ -364,7 +465,7 @@ export async function runSync(
   // ---- main pass ----------------------------------------------------------
   const paths = Array.from(new Set([...local.keys(), ...[...remote.keys()].filter(inScope), ...Object.keys(state).filter(inScope)])).sort();
 
-  const work = () => res.uploaded + res.downloaded + res.deletedLocal + res.deletedRemote + res.conflicts.length;
+  const work = () => res.uploaded + res.downloaded + res.retimed + res.deletedLocal + res.deletedRemote + res.conflicts.length;
   let lastCheckpointWork = 0;
   let lastCheckpointAt = Date.now();
   let done = 0;
@@ -402,7 +503,7 @@ export async function runSync(
           await resolveBothChanged(path, l, r); // first time we've seen both: compare contents
           continue;
         }
-        const lChanged = localChangedSince(l, s);
+        const lChanged = await localChangedSince(l, s);
         const rChanged = rev(r) !== s.remoteRev || r.id !== s.remoteId;
         if (lChanged && rChanged) await resolveBothChanged(path, l, r);
         else if (lChanged) {
@@ -413,9 +514,11 @@ export async function runSync(
           await downloadLocal(path, r);
           await record(path, r);
           res.downloaded++;
+        } else if (await followRemoteTime(path, l, r, s)) {
+          res.retimed++;
         }
       } else if (l && !r) {
-        if (s && settings.propagateDeletes && !localChangedSince(l, s)) {
+        if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
           await app.fileManager.trashFile(l); // deleted in Drive -> delete here
           delete state[path];
           res.deletedLocal++;

@@ -146,6 +146,30 @@ test('first sync with identical existing copy compares streams and records state
  const f=await syncFixture(bytes);const state:any={};
  try{const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,hooks);assert.deepEqual(result.errors,[]);assert.equal(f.uploaded.length,0);assert.equal(state['note.bin'].remoteId,'test');assert.equal(f.adapter.files.size,1);}finally{f.restore();}
 });
+test('Android uploads a changed local file with its local modified time', async () => {
+  const f = await syncFixture(bytes);
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: -1, localSize: bytes.length } };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+    assert.deepEqual(f.uploaded.map((u) => u.target), [{ id: 'test', modifiedTime: new Date(mtime).toISOString() }]);
+  } finally { f.restore(); }
+});
+test('Android leaves the local file alone when only Drive\'s time changed, and remembers the time', async () => {
+  const f = await syncFixture(bytes);
+  const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+  const driveFile = (await f.drive.listTree()).files.get('note.bin')!;
+  driveFile.modifiedTime = '2020-01-02T03:04:05.000Z'; // a usable time, so only the Android rule stops the rewrite
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: mtime, localSize: bytes.length, remoteTime: '2001-01-01T00:00:00.000Z' } };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.downloaded, 0);
+    assert.equal((await f.adapter.stat('note.bin'))!.mtime, mtime);
+    assert.equal(state['note.bin'].remoteTime, '2020-01-02T03:04:05.000Z');
+  } finally { f.restore(); }
+});
 test('initial download installs bytes and records only complete transfer',async()=>{
  const f=await syncFixture();const state:any={};
  try{const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,hooks);assert.deepEqual(result.errors,[]);assert.equal(result.downloaded,1);assert.ok(Buffer.from(f.adapter.files.get('note.bin')!).equals(Buffer.from(bytes)));assert.equal(state['note.bin'].localSize,bytes.length);}finally{f.restore();}
@@ -354,7 +378,7 @@ for(const android of [true,false])test(`SHA match skips cloud contents on ${andr
  try{
   const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,{...hooks,transfer:p=>phases.push(p.phase)});
   assert.deepEqual(result.errors,[]);assert.deepEqual(result.conflicts,[]);assert.equal(f.counts().downloads,0);assert.equal(f.counts().metadata,1);
-  assert.deepEqual(state['note.bin'],{remoteId:'test',remoteRev:remote.md5Checksum,localMtime:(await f.adapter.stat('note.bin'))!.mtime,localSize:bytes.length});
+  assert.deepEqual(state['note.bin'],{remoteId:'test',remoteRev:remote.md5Checksum,localMtime:(await f.adapter.stat('note.bin'))!.mtime,localSize:bytes.length,remoteTime:remote.modifiedTime});
   assert.ok(phases.includes('hash'));assert.equal(f.uploaded.length,0);
  }finally{Platform.isAndroidApp=true;f.restore();}
 });
