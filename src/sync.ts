@@ -146,6 +146,15 @@ export function underPrefix(path: string, prefix: string): boolean {
   return !prefix || path === prefix || path.startsWith(prefix + "/");
 }
 
+export const CREATED_TIMES_STOPPED_WARNING =
+  "Created times are no longer sent on their own from this device, because Drive once moved a file's modified time when only its created time was set. " +
+  "Uploads still send them. To send them on their own again, close Obsidian, then set createdTimesStopped under \"settings\" to false in this plugin's data.json.";
+
+/** Warnings for a whole sync (all folder pairs together), shown once. */
+export function syncWideWarnings(settings: GSyncSettings): string[] {
+  return settings.createdTimesStopped ? [CREATED_TIMES_STOPPED_WARNING] : [];
+}
+
 export async function runSync(
   app: App,
   drive: DriveClient,
@@ -166,7 +175,6 @@ export async function runSync(
   const configDir = vault.configDir;
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
-  if (settings.createdTimesStopped) res.warnings.push("Created times are not sent from this device: Drive once did not keep a modified time put back after setting one.");
 
   const rootId = await drive.ensureFolderPath(scope.remotePath);
   // Don't walk Drive folders this pair will never sync: excluded ones (node_modules/ ...) and
@@ -206,19 +214,21 @@ export async function runSync(
     if (!st) return;
     state[path] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
     if (r.modifiedTime) state[path].remoteTime = r.modifiedTime;
-    // The local created time stays the download time until a created time is written.
-    const fromDownload = ctimeNote === "download" || (previous?.ctimeFromDownload === true && ctimeNote !== "tried");
-    if (fromDownload) state[path].ctimeFromDownload = true;
     if (previous?.ctimeNotKept !== undefined) state[path].ctimeNotKept = previous.ctimeNotKept;
+    const remoteCtime = remoteCreatedText(r);
+    const remoteMs = remoteCreatedTime(r);
+    const localMs = usableCreatedTime(st.ctime);
+    const taken = remoteMs === undefined || (localMs !== undefined && !clearlyEarlier(remoteMs, localMs));
+    // The local created time stays the download time until Drive's created time is written to it.
+    // A device that cannot set created times (Linux) keeps the download time after trying.
+    const ctimeWritten = ctimeNote === "tried" && remoteMs !== undefined && taken;
+    const fromDownload = ctimeNote === "download" || (previous?.ctimeFromDownload === true && !ctimeWritten);
+    if (fromDownload) state[path].ctimeFromDownload = true;
     // Drive's created time counts as taken when this device tried to write it, already has it
     // (or an earlier one), or tried before and could not set it (Linux). Otherwise the next sync
     // gives the local file Drive's earlier time, for example after an upload that kept Drive's
     // earlier created time, or after an editor saved by replacing the file.
-    const remoteCtime = remoteCreatedText(r);
     if (remoteCtime === undefined) return;
-    const remoteMs = remoteCreatedTime(r);
-    const localMs = usableCreatedTime(st.ctime);
-    const taken = remoteMs === undefined || (localMs !== undefined && !clearlyEarlier(remoteMs, localMs));
     const couldNotSet = (ctimeNote === "tried" && !taken) || previous?.ctimeNotSet === remoteCtime;
     if (couldNotSet) state[path].ctimeNotSet = remoteCtime;
     if (ctimeNote === "tried" || taken || couldNotSet) state[path].remoteCtime = remoteCtime;
@@ -476,22 +486,24 @@ export async function runSync(
     const createdTime = msToDriveTime(localCtime);
     if (createdTime === undefined || s.ctimeNotKept === createdTime) return false;
 
-    let updated = await drive.setCreatedTime(r.id, createdTime);
+    // The request below sends Drive's modified time from the listing, which may be minutes old.
+    // If another device uploaded since, that would put its new contents' modified time back.
+    // Read Drive again right before, and leave a changed file to the next sync.
+    const fresh = await drive.getFile(r.id);
+    if (rev(fresh) !== rev(r) || fresh.modifiedTime !== r.modifiedTime || remoteCreatedText(fresh) !== remoteCreatedText(r)) return false;
+    // Send Drive's modified time in the same request: Drive may move it on a metadata change,
+    // and a second request to put it back could fail after the first one moved it.
+    const updated = await drive.setCreatedTime(r.id, createdTime, r.modifiedTime);
     assertSameRemoteContents(updated, r);
-    // Drive may move the modified time on a metadata change; put it back.
     if (updated.modifiedTime !== r.modifiedTime) {
-      updated = await drive.setCreatedTime(r.id, createdTime, r.modifiedTime);
-      assertSameRemoteContents(updated, r);
-      if (updated.modifiedTime !== r.modifiedTime) {
-        // Other devices would take the time of this change as the file's modified time.
-        // Stop for good on this device, so no more files are hit.
-        settings.createdTimesStopped = true;
-        // This device keeps its own modified time: record Drive's new times as already seen.
-        s.remoteRev = rev(updated);
-        s.remoteTime = updated.modifiedTime;
-        s.remoteCtime = remoteCreatedText(updated);
-        throw new Error("Drive did not keep the modified time while setting the created time; created times are no longer sent from this device");
-      }
+      // Other devices would take the time of this change as the file's modified time.
+      // Stop for good on this device, so no more files are hit.
+      settings.createdTimesStopped = true;
+      // This device keeps its own modified time: record Drive's new times as already seen.
+      s.remoteRev = rev(updated);
+      s.remoteTime = updated.modifiedTime;
+      s.remoteCtime = remoteCreatedText(updated);
+      throw new Error("Drive did not keep the modified time while setting the created time; created times are no longer sent from this device");
     }
     if (remoteCreatedText(updated) !== createdTime) {
       s.ctimeNotKept = createdTime;

@@ -4,7 +4,7 @@ import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignI
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
-import { runSync, SyncResult, SyncScope, SyncState, underPrefix } from "./sync";
+import { runSync, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
@@ -382,6 +382,7 @@ export default class GSyncPlugin extends Plugin {
       }
       await this.saveAll();
     }
+    total.warnings.push(...syncWideWarnings(s));
     return total;
   }
 

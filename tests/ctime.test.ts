@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Platform, TFile } from 'obsidian';
-import { runSync, SyncState, RETIME_MAX_BYTES } from '../src/sync';
+import { runSync, SyncState, RETIME_MAX_BYTES, CREATED_TIMES_STOPPED_WARNING, syncWideWarnings } from '../src/sync';
 import { CREATED_TIME_PROPERTY, FUTURE_TOLERANCE_MS } from '../src/modified-time';
 import { DriveClient } from '../src/drive';
 import { DRIVE_FILE_FIELDS } from '../src/remote-metadata';
@@ -342,7 +342,7 @@ test('a later created time in Drive does not replace an earlier local one, which
   assert.deepEqual(r.errors, []);
   assert.deepEqual(v.writes, []);
   assert.equal(v.ctime('a.md'), MAR_2021);
-  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', createdTime: iso(MAR_2021) }]);
+  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) }]);
 });
 
 test('a local created time earlier than Drive\'s is sent to Drive as metadata only, keeping Drive\'s modified time', async () => {
@@ -352,7 +352,7 @@ test('a local created time earlier than Drive\'s is sent to Drive as metadata on
   assert.deepEqual(r.errors, []);
   assert.equal(r.uploaded, 0, 'the contents are not uploaded again');
   assert.equal(r.retimed, 1);
-  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', createdTime: iso(JAN_2020) }]);
+  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', modifiedTime: iso(MAY_2022), createdTime: iso(JAN_2020) }]);
   assert.equal(d.createdTime('Notes/a.md'), iso(JAN_2020));
   assert.equal(d.modifiedTime('Notes/a.md'), iso(MAY_2022));
   d.sent.length = 0;
@@ -363,10 +363,10 @@ test('a local created time is sent to Drive when Drive has none', async () => {
   const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022) });
   const r = await sync(v, d, state);
   assert.deepEqual(r.errors, []);
-  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', createdTime: iso(JAN_2020) }]);
+  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', modifiedTime: iso(MAY_2022), createdTime: iso(JAN_2020) }]);
 });
 
-test('when Drive moves its modified time on a metadata change, the modified time is put back', async () => {
+test('a created time is sent in one request together with Drive\'s modified time, so a Drive that moves it on a metadata change keeps it', async () => {
   const v = fakeVault({ 'a.md': { text: 'A', mtime: MAY_2022, ctime: JAN_2020 } });
   const d = fakeDrive({ 'Notes/a.md': { text: 'A', modifiedTime: iso(MAY_2022) } }, { bumpsTimeOnMetadata: true });
   const state: SyncState = {};
@@ -374,13 +374,30 @@ test('when Drive moves its modified time on a metadata change, the modified time
   const r = await sync(v, d, state);
   assert.deepEqual(r.errors, []);
   assert.deepEqual(d.sent, [
-    { call: 'metadata', path: 'Notes/a.md', createdTime: iso(JAN_2020) },
     { call: 'metadata', path: 'Notes/a.md', modifiedTime: iso(MAY_2022), createdTime: iso(JAN_2020) },
   ]);
   assert.equal(d.modifiedTime('Notes/a.md'), iso(MAY_2022));
   v.writes.length = 0;
   d.sent.length = 0;
   nothingDone(await sync(v, d, state), v, d);
+});
+
+test('a created-time request that Drive applied but whose answer was lost leaves Drive\'s and the local modified time as they were', async () => {
+  const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) }, 'A', {}, { bumpsTimeOnMetadata: true });
+  const setCreatedTime = d.drive.setCreatedTime;
+  d.drive.setCreatedTime = async (id: string, createdTime: string, modifiedTime?: string) => {
+    await setCreatedTime(id, createdTime, modifiedTime);
+    throw new Error('network error after Drive applied the change');
+  };
+  const r = await sync(v, d, state);
+  assert.equal(r.errors.length, 1);
+  d.drive.setCreatedTime = setCreatedTime;
+  assert.equal(d.modifiedTime('Notes/a.md'), iso(MAY_2022), 'Drive\'s modified time did not move');
+  const again = await sync(v, d, state);
+  assert.deepEqual(again.errors, []);
+  assert.equal(v.mtime('a.md'), MAY_2022, 'the local modified time did not take the time of the request');
+  assert.equal(d.modifiedTime('Notes/a.md'), iso(MAY_2022));
+  assert.equal(d.createdTime('Notes/a.md'), iso(JAN_2020));
 });
 
 test('a created time sent while Drive\'s contents changed is not recorded, so the new contents are downloaded next', async () => {
@@ -584,12 +601,63 @@ test('while a modified-time change from Drive waits (file open), no created time
   assert.equal(d.modifiedTime('Notes/a.md'), iso(JUL_2023));
 });
 
-test('Drive\'s contents changing between putting back the modified time and recording is not recorded', async () => {
+test('a file another device uploaded after the listing gets no created time, so its new modified time is not put back', async () => {
+  const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) });
+  const listTree = d.drive.listTree;
+  d.drive.listTree = async (root: string) => {
+    const listed = await listTree(root);
+    d.put('Notes/a.md', 'A from another device', iso(JUL_2023));
+    return listed;
+  };
+  const r = await sync(v, d, state);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(d.sent, [], 'no created time was sent');
+  assert.equal(d.modifiedTime('Notes/a.md'), iso(JUL_2023), 'Drive keeps the other device\'s modified time');
+  d.drive.listTree = listTree;
+  const again = await sync(v, d, state);
+  assert.deepEqual(again.errors, []);
+  assert.equal(again.downloaded, 1);
+  assert.equal(v.text('a.md'), 'A from another device');
+  assert.equal(v.mtime('a.md'), JUL_2023);
+});
+
+test('a file whose Drive modified time alone changed after the listing gets no created time, so the new time is not put back', async () => {
+  const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) });
+  const listTree = d.drive.listTree;
+  d.drive.listTree = async (root: string) => {
+    const listed = await listTree(root);
+    d.put('Notes/a.md', 'A', iso(JUL_2023)); // same bytes
+    return listed;
+  };
+  const r = await sync(v, d, state);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(d.sent, []);
+  assert.equal(d.modifiedTime('Notes/a.md'), iso(JUL_2023));
+});
+
+test('a file whose Drive created time changed after the listing gets no created time, so an earlier one from another device stays', async () => {
+  const EARLIER = Date.UTC(2019, 0, 1);
+  const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) });
+  const listTree = d.drive.listTree;
+  d.drive.listTree = async (root: string) => {
+    const listed = await listTree(root);
+    d.setCreated('Notes/a.md', iso(EARLIER));
+    return listed;
+  };
+  const r = await sync(v, d, state);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(d.sent, []);
+  assert.equal(d.createdTime('Notes/a.md'), iso(EARLIER));
+  d.drive.listTree = listTree;
+  await sync(v, d, state);
+  assert.equal(v.ctime('a.md'), EARLIER, 'the next sync gives the local file the earlier time');
+});
+
+test('Drive\'s contents changing with the same modified time while a created time is sent is not recorded', async () => {
   const { v, d, state } = await synced({ mtime: MAY_2022, ctime: JAN_2020 }, { modifiedTime: iso(MAY_2022), createdTime: iso(MAR_2021) }, 'A', {}, { bumpsTimeOnMetadata: true });
   const setCreatedTime = d.drive.setCreatedTime;
   d.drive.setCreatedTime = async (id: string, createdTime: string, modifiedTime?: string) => {
-    const out = await setCreatedTime(id, createdTime, modifiedTime);
-    if (!modifiedTime) return out;
+    await setCreatedTime(id, createdTime, modifiedTime);
     // Same modified time, so only the contents check can see the change.
     d.put('Notes/a.md', 'A from another device', iso(MAY_2022));
     return d.drive.getFile(id);
@@ -628,18 +696,41 @@ test('when Drive will not keep a modified time put back, sending created times s
   const { d, stopped } = await putBackIgnored();
   assert.equal(stopped.errors.length, 1);
   assert.match(stopped.errors[0], /did not keep the modified time/);
-  assert.deepEqual(d.sent.map((s) => s.path), ['Notes/a.md', 'Notes/a.md'], 'b.md was not touched');
+  assert.deepEqual(d.sent.map((s) => s.path), ['Notes/a.md'], 'b.md was not touched');
 });
 
-test('once Drive did not keep a modified time put back, later syncs send no created times and say why', async () => {
+test('once Drive did not keep a modified time put back, later syncs send no created times on their own', async () => {
   const { v, d, run, ownSettings } = await putBackIgnored();
   assert.equal(ownSettings.createdTimesStopped, true, 'the stop is saved with the settings');
   v.writes.length = 0;
   d.sent.length = 0;
   const later = await run();
   assert.deepEqual(later.errors, []);
-  assert.match(later.warnings.join('\n'), /Created times are not sent from this device/);
   assert.deepEqual(d.sent, [], 'b.md was not touched');
+});
+
+test('once created times are stopped, one warning for the whole sync says uploads still send them and how to undo the stop', async () => {
+  const { run, ownSettings } = await putBackIgnored();
+  const later = await run();
+  assert.deepEqual(later.warnings, [], 'not repeated by each folder pair');
+  assert.deepEqual(syncWideWarnings(ownSettings), [CREATED_TIMES_STOPPED_WARNING]);
+  assert.match(CREATED_TIMES_STOPPED_WARNING, /Uploads still send them/);
+  assert.match(CREATED_TIMES_STOPPED_WARNING, /close Obsidian, then set createdTimesStopped under "settings" to false/);
+});
+
+test('without a stop, a sync has no created-time warning', () => {
+  assert.deepEqual(syncWideWarnings({ ...settings }), []);
+});
+
+test('once created times are stopped, an upload still sends the created time', async () => {
+  const { v, d, run } = await putBackIgnored();
+  v.edit('b.md', 'B2', JUL_2023);
+  d.sent.length = 0;
+  const later = await run();
+  assert.deepEqual(later.errors, []);
+  assert.deepEqual(d.sent.filter((s) => s.path === 'Notes/b.md'), [
+    { call: 'update', path: 'Notes/b.md', modifiedTime: iso(JUL_2023), createdTime: iso(JAN_2020) },
+  ]);
 });
 
 test('once Drive did not keep a modified time put back, this device keeps its own modified time', async () => {
@@ -699,6 +790,18 @@ test('a file downloaded without a created time takes one that arrives in Drive l
   assert.equal(state['a.md'].ctimeFromDownload, undefined);
 });
 
+test('on a device that cannot set created times, a file downloaded without one stays marked as downloaded after Drive gets one', async () => {
+  const v = fakeVault({}, { keepsCtime: false });
+  const d = fakeDrive({ 'Notes/a.md': { text: 'A', modifiedTime: iso(MAY_2022) } });
+  const state: SyncState = {};
+  await sync(v, d, state);
+  d.setCreated('Notes/a.md', iso(JAN_2020));
+  const r = await sync(v, d, state);
+  assert.deepEqual(r.errors, []);
+  assert.notEqual(v.ctime('a.md'), JAN_2020, 'this device kept the download time');
+  assert.equal(state['a.md'].ctimeFromDownload, true);
+});
+
 test('a conflict copy made when Drive has no created time does not send the copy\'s own', async () => {
   const { v, d, state } = await synced({ mtime: MAY_2022, ctime: MAR_2021 }, { modifiedTime: iso(MAY_2022) });
   d.put('Notes/a.md', 'A from Drive', iso(JUL_2023));
@@ -730,7 +833,7 @@ test('records from older versions send an earlier local created time once, then 
   delete state['a.md'].remoteCtime;
   const r = await sync(v, d, state);
   assert.deepEqual(r.errors, []);
-  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', createdTime: iso(JAN_2020) }]);
+  assert.deepEqual(d.sent, [{ call: 'metadata', path: 'Notes/a.md', modifiedTime: iso(MAY_2022), createdTime: iso(JAN_2020) }]);
   d.sent.length = 0;
   v.writes.length = 0;
   nothingDone(await sync(v, d, state), v, d);
