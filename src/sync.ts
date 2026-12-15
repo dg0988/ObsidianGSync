@@ -7,7 +7,7 @@ import { transferChunkBytes } from "./transfer-settings";
 import { assertLocalUnchanged, sameStat, Snapshot } from "./local-files";
 import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
-import { driveTimeToMs, msToDriveTime } from "./modified-time";
+import { clearlyEarlier, driveTimeToMs, earliest, msToDriveTime, remoteCreatedText, remoteCreatedTime, TIME_SLACK_MS, usableCreatedTime } from "./modified-time";
 
 /** What both sides looked like the last time this path was in sync. */
 export interface SyncRecord {
@@ -20,13 +20,34 @@ export interface SyncRecord {
    * (same bytes, so the same md5). Missing in records saved by older versions.
    */
   remoteTime?: string;
+  /**
+   * The created time Drive carried (see modified-time.ts) once this device had taken it, or had
+   * tried to. A different value in Drive means another device sent an earlier created time.
+   * Missing in records saved by older versions, and when Drive carries none.
+   */
+  remoteCtime?: string;
+  /**
+   * This device downloaded the file while Drive carried no created time, so the local created
+   * time is only when it was downloaded. It is not sent to Drive.
+   */
+  ctimeFromDownload?: boolean;
+  /** A local created time Drive did not keep when it was sent; it is not sent again. */
+  ctimeNotKept?: string;
+  /**
+   * Drive's created time this device tried to write and could not (Linux cannot set created
+   * times); it is not tried again.
+   */
+  ctimeNotSet?: string;
 }
 export type SyncState = Record<string, SyncRecord>;
 
 export interface SyncResult {
   uploaded: number;
   downloaded: number;
-  /** Files whose contents matched Drive and only took Drive's modified time. */
+  /**
+   * Files whose contents matched Drive and only the times moved: the local file took Drive's
+   * times, or Drive took the local created time.
+   */
   retimed: number;
   deletedLocal: number;
   deletedRemote: number;
@@ -68,7 +89,7 @@ const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
 export const RETIME_MAX_BYTES = 32 * 1024 * 1024;
 
 /** How far a file's time may differ from the time we just set and still count as ours. */
-export const RETIME_TIME_SLACK_MS = 2000;
+export const RETIME_TIME_SLACK_MS = TIME_SLACK_MS;
 
 function parseExcludes(raw: string): string[] {
   return raw
@@ -145,6 +166,7 @@ export async function runSync(
   const configDir = vault.configDir;
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
   if (android) res.warnings.push(...await android.recover());
+  if (settings.createdTimesStopped) res.warnings.push("Created times are not sent from this device: Drive once did not keep a modified time put back after setting one.");
 
   const rootId = await drive.ensureFolderPath(scope.remotePath);
   // Don't walk Drive folders this pair will never sync: excluded ones (node_modules/ ...) and
@@ -167,12 +189,39 @@ export async function runSync(
   const remote = tree.files;
 
   // ---- helpers ------------------------------------------------------------
+  /**
+   * What the last successful write of a path did to its created time, for record() to save:
+   * "tried": a created time was written (a device that cannot set it keeps its own);
+   * "download": the file came from Drive without a created time, so its local created time is
+   * only when it was downloaded.
+   */
+  const ctimeNotes = new Map<string, "tried" | "download">();
+
   const record = async (path: string, r: RemoteFile, expected?: Snapshot) => {
+    const ctimeNote = ctimeNotes.get(path);
+    ctimeNotes.delete(path);
+    const previous = state[path];
     const st = await vault.adapter.stat(path);
     if (expected !== undefined && !sameStat(expected, st)) throw new Error("Local file changed before recording sync; retry sync");
     if (!st) return;
     state[path] = { remoteId: r.id, remoteRev: rev(r), localMtime: st.mtime, localSize: st.size };
     if (r.modifiedTime) state[path].remoteTime = r.modifiedTime;
+    // The local created time stays the download time until a created time is written.
+    const fromDownload = ctimeNote === "download" || (previous?.ctimeFromDownload === true && ctimeNote !== "tried");
+    if (fromDownload) state[path].ctimeFromDownload = true;
+    if (previous?.ctimeNotKept !== undefined) state[path].ctimeNotKept = previous.ctimeNotKept;
+    // Drive's created time counts as taken when this device tried to write it, already has it
+    // (or an earlier one), or tried before and could not set it (Linux). Otherwise the next sync
+    // gives the local file Drive's earlier time, for example after an upload that kept Drive's
+    // earlier created time, or after an editor saved by replacing the file.
+    const remoteCtime = remoteCreatedText(r);
+    if (remoteCtime === undefined) return;
+    const remoteMs = remoteCreatedTime(r);
+    const localMs = usableCreatedTime(st.ctime);
+    const taken = remoteMs === undefined || (localMs !== undefined && !clearlyEarlier(remoteMs, localMs));
+    const couldNotSet = (ctimeNote === "tried" && !taken) || previous?.ctimeNotSet === remoteCtime;
+    if (couldNotSet) state[path].ctimeNotSet = remoteCtime;
+    if (ctimeNote === "tried" || taken || couldNotSet) state[path].remoteCtime = remoteCtime;
   };
 
   const ensureRemoteParent = async (path: string): Promise<string> => {
@@ -200,22 +249,38 @@ export async function runSync(
     }
   };
 
-  /** Write a file. With `mtime`, the file keeps that modified time instead of "now". */
-  const writeLocal = async (path: string, data: ArrayBuffer, mtime?: number) => {
-    const options = mtime === undefined ? undefined : { mtime };
+  /**
+   * Write a file. With `mtime`, the file keeps that modified time instead of "now"; with
+   * `ctime`, it takes that created time (devices that cannot set created times ignore it).
+   */
+  const writeLocal = async (path: string, data: ArrayBuffer, mtime?: number, ctime?: number) => {
+    const times: { mtime?: number; ctime?: number } = {};
+    if (mtime !== undefined) times.mtime = mtime;
+    if (ctime !== undefined) times.ctime = ctime;
+    const options = Object.keys(times).length ? times : undefined;
     const existing = vault.getAbstractFileByPath(path);
     if (existing instanceof TFile) await vault.modifyBinary(existing, data, options);
     else {
       await ensureLocalParent(path);
       await vault.createBinary(path, data, options);
     }
+    if (ctime !== undefined) ctimeNotes.set(path, "tried");
   };
 
-  const uploadNew = async (path: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> => {
+  /**
+   * The local created time worth keeping or sending: none when it is only when this device
+   * downloaded the file, or when it looks wrong (see modified-time.ts).
+   */
+  const localCreatedTime = (path: string, ctime: number | undefined): number | undefined => {
+    if (state[path]?.ctimeFromDownload) return undefined;
+    return usableCreatedTime(ctime);
+  };
+
+  const uploadNew = async (path: string, data: ArrayBuffer, modifiedTime?: string, createdTime?: string): Promise<RemoteFile> => {
     if (scope.readOnly) throw new Error("Read-only folder: uploads are not allowed");
     const parentId = await ensureRemoteParent(path);
     const name = path.split("/").pop() as string;
-    return drive.createFile(name, parentId, data, modifiedTime);
+    return drive.createFile(name, parentId, data, modifiedTime, createdTime);
   };
 
   const downloading = (path: string, remote: RemoteFile) => {
@@ -228,10 +293,20 @@ export async function runSync(
       hooks.transfer?.({ phase: "download", path });
       const data = await drive.download(remote.id);
       hooks.transfer?.({ phase: "install", path });
-      return writeLocal(path, data, driveTimeToMs(remote.modifiedTime));
+      // The earlier created time wins; without one in Drive, the file keeps its own.
+      const remoteCtime = remoteCreatedTime(remote);
+      const existing = await vault.adapter.stat(path);
+      if (remoteCtime === undefined) {
+        await writeLocal(path, data, driveTimeToMs(remote.modifiedTime));
+        // A new local file got "now" as its created time: not a time to send to other devices.
+        if (!existing) ctimeNotes.set(path, "download");
+        return;
+      }
+      const ctime = earliest(localCreatedTime(path, existing?.ctime), remoteCtime);
+      return writeLocal(path, data, driveTimeToMs(remote.modifiedTime), ctime);
     }
-    // Android installs the staged copy with adapter.copy, which takes no modified time,
-    // so the file keeps the install time.
+    // Android installs the staged copy with adapter.copy, which takes no modified or created
+    // time, so the file keeps the install time.
     const expected = await vault.adapter.stat(path);
     const staged = await android.stage(downloading(path, remote), () => downloading(path, remote));
     try {
@@ -241,7 +316,11 @@ export async function runSync(
     finally { await staged.dispose(); }
   };
 
-  const uploadLocal = async (path: string, remoteId?: string): Promise<RemoteFile> => {
+  /**
+   * Upload the local file, as a new Drive file or over `remote`. `copyCreatedTime` is Drive's
+   * created time for a conflict copy made from Drive's version.
+   */
+  const uploadLocal = async (path: string, remote?: RemoteFile, copyCreatedTime?: number): Promise<RemoteFile> => {
     if (scope.readOnly) throw new Error("Read-only folder: uploads are not allowed");
     if (!android) {
       hooks.transfer?.({ phase: "upload", path });
@@ -253,13 +332,23 @@ export async function runSync(
       const data = await vault.readBinary(file);
       await assertLocalUnchanged(vault.adapter, path, before);
       const modifiedTime = msToDriveTime(before.mtime);
-      return remoteId ? drive.updateFile(remoteId, data, modifiedTime) : uploadNew(path, data, modifiedTime);
+      // The earlier created time wins, so Drive's earlier one is kept.
+      const localCtime = localCreatedTime(path, before.ctime);
+      const remoteCtime = remote ? remoteCreatedTime(remote) : undefined;
+      const sentCtime = earliest(earliest(localCtime, remoteCtime), copyCreatedTime);
+      const createdTime = msToDriveTime(sentCtime);
+      if (remote) return drive.updateFile(remote.id, data, modifiedTime, createdTime);
+      return uploadNew(path, data, modifiedTime, createdTime);
     }
+    // Android sends no created time of its own: what Android reports as one may not be when the
+    // file was made. Drive keeps the created time it already has, and a conflict copy gets
+    // Drive's.
     const expected = await vault.adapter.stat(path);
     if (!expected) throw new Error("Local file missing");
     const modifiedTime = msToDriveTime(expected.mtime);
-    const target = remoteId ? { id: remoteId, modifiedTime } : {
+    const target = remote ? { id: remote.id, modifiedTime } : {
       name: path.split("/").pop() as string, parentId: await ensureRemoteParent(path), modifiedTime,
+      createdTime: msToDriveTime(copyCreatedTime),
     };
     await android.assertUnchanged(path, expected);
     const chunkSize = transferChunkBytes(settings.transferChunkSizeMiB);
@@ -292,49 +381,126 @@ export async function runSync(
   };
 
   /**
-   * Neither side's bytes changed, but Drive's modified time did (another device uploaded the
-   * same bytes with a new time). Give the local file that time without downloading.
-   * Returns true when the local file was rewritten.
+   * Neither side's bytes changed, but Drive's times did: another device uploaded the same bytes
+   * with a new modified time, or sent an earlier created time. Give the local file those times
+   * without downloading, in one rewrite. Returns true when the local file was rewritten.
    */
-  const followRemoteTime = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
-    if (!r.modifiedTime) return false;
-    if (s.remoteTime === r.modifiedTime) return false;
-    const remember = () => { s.remoteTime = r.modifiedTime; return false; };
-    // Records from older versions have no remoteTime. Then we cannot tell whether Drive's time
-    // is newer information or just the upload time, so only remember it.
-    if (s.remoteTime === undefined) return remember();
+  const followRemoteTimes = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
+    const mtimeChanged = !!r.modifiedTime && s.remoteTime !== r.modifiedTime;
+    const remoteCtimeText = remoteCreatedText(r);
+    const ctimeChanged = remoteCtimeText !== s.remoteCtime;
+    if (!mtimeChanged && !ctimeChanged) return false;
+    const remember = () => {
+      if (mtimeChanged) s.remoteTime = r.modifiedTime;
+      s.remoteCtime = remoteCtimeText;
+      return false;
+    };
     // Android installs files with adapter.copy, which cannot set a time.
     if (android) return remember();
-    const mtime = driveTimeToMs(r.modifiedTime);
-    if (mtime === undefined) return remember();
-    // An edit made right after the write gets "now" as its time. If Drive's time is that close
-    // to now, the check after the write could not tell the edit apart, so try a later sync.
-    if (Math.abs(mtime - Date.now()) <= RETIME_TIME_SLACK_MS) return false;
+
+    // The times Drive asks for; undefined means there is nothing to set.
+    // Records from older versions have no remoteTime. Then we cannot tell whether Drive's
+    // modified time is newer information or just the upload time, so it is only remembered.
+    // A created time is always safe to take: only an earlier one is ever taken.
+    let mtime = mtimeChanged && s.remoteTime !== undefined ? driveTimeToMs(r.modifiedTime) : undefined;
+    let ctime = ctimeChanged ? remoteCreatedTime(r) : undefined;
+    // ctime and mtime are cleared below when there turns out to be nothing to set.
+    if (mtime === undefined && ctime === undefined) return remember();
     // Rewriting a note that is open in an editor could disturb typing; try a later sync.
     if (isOpenInEditor(path)) return false;
 
     // Use the disk, not Obsidian's cached stat, which may not have seen a fresh edit yet.
     const expected = await vault.adapter.stat(path);
     if (!expected || expected.type !== "file") throw new Error("Local file missing");
-    // An edit the cache has not seen yet: leave it (and Drive's time) for the next sync,
+    // An edit the cache has not seen yet: leave it (and Drive's times) for the next sync,
     // which will upload the edit.
     if (expected.mtime !== s.localMtime || expected.size !== s.localSize) return false;
-    if (expected.mtime === mtime) return remember();
+    if (mtime === expected.mtime) mtime = undefined;
+    // The earlier created time wins: a later one in Drive is only remembered.
+    if (ctime !== undefined && !clearlyEarlier(ctime, localCreatedTime(path, expected.ctime))) ctime = undefined;
+    if (mtime === undefined && ctime === undefined) return remember();
     if (expected.size > RETIME_MAX_BYTES) return remember();
+    // The file keeps its modified time when only the created time changes.
+    const mtimeToWrite = mtime ?? expected.mtime;
+    // An edit made right after the write gets "now" as its time. If the time we write is that
+    // close to now, the check after the write could not tell the edit apart: try a later sync.
+    if (Math.abs(mtimeToWrite - Date.now()) <= RETIME_TIME_SLACK_MS) return false;
 
     const data = await vault.readBinary(l);
     await assertLocalUnchanged(vault.adapter, path, expected);
     hooks.transfer?.({ phase: "install", path });
-    await writeLocal(path, data, mtime);
+    await writeLocal(path, data, mtimeToWrite, ctime);
     // An edit that lands right after the write must not be recorded as "in sync". Such an edit
     // gets "now" as its time, far from the old time we set; the 2 s slack allows for file
-    // systems that store times coarsely.
+    // systems that store times coarsely. The created time is not checked: a device that cannot
+    // set it (Linux) keeps its own, and is not asked again.
     const written = await vault.adapter.stat(path);
     if (!written) throw new Error("Local file missing after setting its time; retry sync");
     const sizeKept = written.size === data.byteLength;
-    const timeKept = Math.abs(written.mtime - mtime) <= RETIME_TIME_SLACK_MS;
+    const timeKept = Math.abs(written.mtime - mtimeToWrite) <= RETIME_TIME_SLACK_MS;
     if (!sizeKept || !timeKept) throw new Error("Local file changed while setting its time; retry sync");
+    // record() saves Drive's created time as taken: this device tried to write it, or it was
+    // only remembered because the local one is earlier.
     await record(path, r, written);
+    return true;
+  };
+
+  /** The contents changed in Drive meanwhile: the next sync sees the new contents. */
+  const assertSameRemoteContents = (updated: RemoteFile, r: RemoteFile) => {
+    if (rev(updated) !== rev(r)) throw new Error("Remote file changed while setting its created time; retry sync");
+  };
+
+  /**
+   * Neither side's bytes changed, but the local created time is earlier than the one in Drive
+   * (or Drive has none). Send it as metadata only, keeping Drive's modified time.
+   * Returns true when Drive's created time was set.
+   */
+  const pushCreatedTime = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
+    if (settings.createdTimesStopped) return false;
+    if (s.ctimeFromDownload) return false;
+    // Drive's times changed and this device left them for a later sync (see followRemoteTimes).
+    // Recording Drive's times now would lose that change.
+    const mtimePending = !!r.modifiedTime && s.remoteTime !== r.modifiedTime;
+    if (mtimePending || remoteCreatedText(r) !== s.remoteCtime) return false;
+    const remoteCtime = remoteCreatedTime(r);
+    // Obsidian's cached created time first, so files with nothing to send cost no disk access.
+    const cachedCtime = usableCreatedTime(l.stat.ctime);
+    if (cachedCtime === undefined || !clearlyEarlier(cachedCtime, remoteCtime)) return false;
+
+    const expected = await vault.adapter.stat(path);
+    if (!expected || expected.type !== "file") return false;
+    // An edit not recorded yet: the next sync uploads it, created time included.
+    if (expected.mtime !== s.localMtime || expected.size !== s.localSize) return false;
+    const localCtime = usableCreatedTime(expected.ctime);
+    if (localCtime === undefined || !clearlyEarlier(localCtime, remoteCtime)) return false;
+    const createdTime = msToDriveTime(localCtime);
+    if (createdTime === undefined || s.ctimeNotKept === createdTime) return false;
+
+    let updated = await drive.setCreatedTime(r.id, createdTime);
+    assertSameRemoteContents(updated, r);
+    // Drive may move the modified time on a metadata change; put it back.
+    if (updated.modifiedTime !== r.modifiedTime) {
+      updated = await drive.setCreatedTime(r.id, createdTime, r.modifiedTime);
+      assertSameRemoteContents(updated, r);
+      if (updated.modifiedTime !== r.modifiedTime) {
+        // Other devices would take the time of this change as the file's modified time.
+        // Stop for good on this device, so no more files are hit.
+        settings.createdTimesStopped = true;
+        // This device keeps its own modified time: record Drive's new times as already seen.
+        s.remoteRev = rev(updated);
+        s.remoteTime = updated.modifiedTime;
+        s.remoteCtime = remoteCreatedText(updated);
+        throw new Error("Drive did not keep the modified time while setting the created time; created times are no longer sent from this device");
+      }
+    }
+    if (remoteCreatedText(updated) !== createdTime) {
+      s.ctimeNotKept = createdTime;
+      throw new Error("Drive did not keep the created time; it is not sent again for this file");
+    }
+    await assertLocalUnchanged(vault.adapter, path, expected);
+    s.remoteRev = rev(updated);
+    s.remoteTime = updated.modifiedTime;
+    s.remoteCtime = createdTime;
     return true;
   };
 
@@ -369,7 +535,7 @@ export async function runSync(
       const lChanged = !s || await localChangedSince(l, s);
       const rChanged = !s || rev(r) !== s.remoteRev || r.id !== s.remoteId;
       if (!lChanged && !rChanged) {
-        if (s && await followRemoteTime(path, l, r, s)) res.retimed++;
+        if (s && await followRemoteTimes(path, l, r, s)) res.retimed++;
         return;
       }
       if (!s && validSha256(r.sha256Checksum) && String(l.stat.size) === r.size) {
@@ -430,10 +596,10 @@ export async function runSync(
         }
         hooks.transfer?.({ phase: "install", path: cPath });
         await staged.install(cPath, null);
-        const cRemote = await uploadLocal(cPath);
+        const cRemote = await uploadLocal(cPath, undefined, remoteCreatedTime(r));
         await record(cPath, cRemote);
         await android.assertUnchanged(path, expected);
-        const updated = await uploadLocal(path, r.id);
+        const updated = await uploadLocal(path, r);
         await record(path, updated);
         res.conflicts.push(path);
         return;
@@ -449,15 +615,20 @@ export async function runSync(
     // Keep both: local wins the original name, Drive's version is saved beside it.
     const cPath = conflictPath(path);
     hooks.transfer?.({ phase: "install", path: cPath });
-    // The copy is Drive's version, so it keeps Drive's time; the original keeps the local time.
-    // Times that look wrong (see modified-time.ts) are left out, and the file gets "now".
+    // The copy is Drive's version, so it keeps Drive's times; the original keeps the local
+    // modified time and the earlier created time. Times that look wrong (see modified-time.ts)
+    // are left out, and the file gets "now".
     const remoteMtime = driveTimeToMs(r.modifiedTime);
-    await writeLocal(cPath, rd, remoteMtime);
+    const remoteCtime = remoteCreatedTime(r);
+    await writeLocal(cPath, rd, remoteMtime, remoteCtime);
+    // Without a created time in Drive, the copy's own created time is "now": not one to send.
+    if (remoteCtime === undefined) ctimeNotes.set(cPath, "download");
     hooks.transfer?.({ phase: "upload", path: cPath });
-    const cRemote = await uploadNew(cPath, rd, msToDriveTime(remoteMtime));
+    const cRemote = await uploadNew(cPath, rd, msToDriveTime(remoteMtime), msToDriveTime(remoteCtime));
     await record(cPath, cRemote);
     hooks.transfer?.({ phase: "upload", path });
-    const updated = await drive.updateFile(r.id, ld, msToDriveTime(expected.mtime));
+    const originalCtime = earliest(localCreatedTime(path, expected.ctime), remoteCtime);
+    const updated = await drive.updateFile(r.id, ld, msToDriveTime(expected.mtime), msToDriveTime(originalCtime));
     await record(path, updated);
     res.conflicts.push(path);
   };
@@ -507,14 +678,17 @@ export async function runSync(
         const rChanged = rev(r) !== s.remoteRev || r.id !== s.remoteId;
         if (lChanged && rChanged) await resolveBothChanged(path, l, r);
         else if (lChanged) {
-          const updated = await uploadLocal(path, r.id);
+          const updated = await uploadLocal(path, r);
           await record(path, updated);
           res.uploaded++;
         } else if (rChanged) {
           await downloadLocal(path, r);
           await record(path, r);
           res.downloaded++;
-        } else if (await followRemoteTime(path, l, r, s)) {
+        } else if (await followRemoteTimes(path, l, r, s)) {
+          res.retimed++;
+        } else if (!android && await pushCreatedTime(path, l, r, s)) {
+          // Android sends no created time (see uploadLocal).
           res.retimed++;
         }
       } else if (l && !r) {

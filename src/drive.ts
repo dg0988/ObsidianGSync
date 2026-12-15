@@ -1,7 +1,7 @@
 import { requestUrl, RequestUrlResponse } from "obsidian";
 
 import { downloadChunks, uploadChunks, BinarySource, ByteProgress, UploadTarget } from "./drive-transfer";
-import { withModifiedTime } from "./modified-time";
+import { withTimes } from "./modified-time";
 import { DRIVE_FILE_FIELDS as FIELDS } from "./remote-metadata";
 
 const API = "https://www.googleapis.com/drive/v3";
@@ -19,6 +19,8 @@ export interface RemoteFile {
   modifiedTime: string;
   size?: string;
   version?: string;
+  /** Key-value pairs on the file; GSync keeps the local created time here. */
+  properties?: Record<string, string>;
 }
 
 export interface RemoteTree {
@@ -365,9 +367,10 @@ export class DriveClient {
   /**
    * Upload a new file. `modifiedTime` (RFC 3339) is the local file's modified time, so Drive
    * and the other devices see when the note was last edited, not when it was uploaded.
+   * `createdTime` (RFC 3339) is kept in the file's properties, for the same reason.
    */
-  async createFile(name: string, parentId: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> {
-    const { contentType, body } = multipartBody(withModifiedTime({ name, parents: [parentId] }, modifiedTime), data);
+  async createFile(name: string, parentId: string, data: ArrayBuffer, modifiedTime?: string, createdTime?: string): Promise<RemoteFile> {
+    const { contentType, body } = multipartBody(withTimes({ name, parents: [parentId] }, modifiedTime, createdTime), data);
     const r = await this.req(`${UPLOAD}/files?uploadType=multipart&fields=${FIELDS}`, {
       method: "POST",
       contentType,
@@ -376,9 +379,12 @@ export class DriveClient {
     return r.json as RemoteFile;
   }
 
-  /** Replace a file's contents. With `modifiedTime`, Drive also keeps the local modified time. */
-  async updateFile(id: string, data: ArrayBuffer, modifiedTime?: string): Promise<RemoteFile> {
-    if (!modifiedTime) {
+  /**
+   * Replace a file's contents. With `modifiedTime`, Drive also keeps the local modified time;
+   * with `createdTime`, the created-time property is set too.
+   */
+  async updateFile(id: string, data: ArrayBuffer, modifiedTime?: string, createdTime?: string): Promise<RemoteFile> {
+    if (!modifiedTime && !createdTime) {
       const r = await this.req(`${UPLOAD}/files/${id}?uploadType=media&fields=${FIELDS}`, {
         method: "PATCH",
         contentType: "application/octet-stream",
@@ -386,11 +392,24 @@ export class DriveClient {
       });
       return r.json as RemoteFile;
     }
-    const { contentType, body } = multipartBody({ modifiedTime }, data);
+    const { contentType, body } = multipartBody(withTimes({}, modifiedTime, createdTime), data);
     const r = await this.req(`${UPLOAD}/files/${id}?uploadType=multipart&fields=${FIELDS}`, {
       method: "PATCH",
       contentType,
       body,
+    });
+    return r.json as RemoteFile;
+  }
+
+  /**
+   * Set only a file's created-time property; the contents are not sent. Drive may move the
+   * modified time on any change, so a `modifiedTime` given here is set in the same request.
+   */
+  async setCreatedTime(id: string, createdTime: string, modifiedTime?: string): Promise<RemoteFile> {
+    const r = await this.req(`${API}/files/${encodeURIComponent(id)}?fields=${FIELDS}`, {
+      method: "PATCH",
+      contentType: "application/json",
+      body: JSON.stringify(withTimes({}, modifiedTime, createdTime)),
     });
     return r.json as RemoteFile;
   }

@@ -34,6 +34,12 @@ export interface GSyncSettings {
   /** Extra vault folders, each synced with its own Drive folder. */
   pairs: FolderPair[];
   configSync: ConfigSyncSettings;
+  /**
+   * Set when Drive would not keep a modified time put back after setting a created time.
+   * Created times are then no longer sent from this device, so no more files get a wrong
+   * modified time. Not shown in the settings tab.
+   */
+  createdTimesStopped?: boolean;
 }
 
 export const DEFAULT_SETTINGS: GSyncSettings = {

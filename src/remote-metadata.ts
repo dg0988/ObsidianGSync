@@ -1,6 +1,6 @@
 import type { RemoteFile } from './drive';
 
-export const DRIVE_FILE_FIELDS = 'id,name,mimeType,md5Checksum,sha256Checksum,modifiedTime,size,version';
+export const DRIVE_FILE_FIELDS = 'id,name,mimeType,md5Checksum,sha256Checksum,modifiedTime,size,version,properties';
 export function fileSize(file: RemoteFile): number {
   if (!/^\d+$/.test(file.size ?? '')) throw new Error('Missing remote file size');
   const size = Number(file.size);
