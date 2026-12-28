@@ -52,10 +52,10 @@ test('resumable upload recovers a lost acknowledgement without duplicating bytes
 import { AndroidFiles, AppendMismatchError, resetAppendCheck } from '../src/android-files';
 class MemoryAdapter {
  files=new Map<string,Uint8Array>(); dirs=new Set<string>(); clock=1; times=new Map<string,number>(); maxAppend=0;
- failRenameTo='';
+ failRenameTo=''; ctime=1;
  async exists(p:string){return this.files.has(p)||this.dirs.has(p);}
  async mkdir(p:string){this.dirs.add(p);}
- async stat(p:string){const b=this.files.get(p);return b?{type:'file',size:b.length,mtime:this.times.get(p)??1,ctime:1}:null;}
+ async stat(p:string){const b=this.files.get(p);return b?{type:'file',size:b.length,mtime:this.times.get(p)??1,ctime:this.ctime}:null;}
  async writeBinary(p:string,b:ArrayBuffer){this.files.set(p,new Uint8Array(b).slice());this.times.set(p,++this.clock);}
  async appendBinary(p:string,b:ArrayBuffer){this.maxAppend=Math.max(this.maxAppend,b.byteLength);const old=this.files.get(p)!;this.files.set(p,Buffer.concat([old,new Uint8Array(b)]));}
  async write(p:string,s:string){await this.writeBinary(p,new TextEncoder().encode(s).buffer);}
@@ -145,6 +145,80 @@ const hooks={checkpoint:async()=>{},progress:()=>{}};
 test('first sync with identical existing copy compares streams and records state',async()=>{
  const f=await syncFixture(bytes);const state:any={};
  try{const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,hooks);assert.deepEqual(result.errors,[]);assert.equal(f.uploaded.length,0);assert.equal(state['note.bin'].remoteId,'test');assert.equal(f.adapter.files.size,1);}finally{f.restore();}
+});
+test('Android uploads a changed local file with its local modified time', async () => {
+  const f = await syncFixture(bytes);
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: -1, localSize: bytes.length } };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+    assert.deepEqual(f.uploaded.map((u) => u.target), [{ id: 'test', modifiedTime: new Date(mtime).toISOString() }]);
+  } finally { f.restore(); }
+});
+test('Android leaves the local file alone when only Drive\'s time changed, and remembers the time', async () => {
+  const f = await syncFixture(bytes);
+  const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+  const driveFile = (await f.drive.listTree()).files.get('note.bin')!;
+  driveFile.modifiedTime = '2020-01-02T03:04:05.000Z'; // a usable time, so only the Android rule stops the rewrite
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: mtime, localSize: bytes.length, remoteTime: '2001-01-01T00:00:00.000Z' } };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.downloaded, 0);
+    assert.equal((await f.adapter.stat('note.bin'))!.mtime, mtime);
+    assert.equal(state['note.bin'].remoteTime, '2020-01-02T03:04:05.000Z');
+  } finally { f.restore(); }
+});
+test('Android does not take Drive\'s earlier created time, and remembers it', async () => {
+  const f = await syncFixture(bytes);
+  const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+  const driveFile = (await f.drive.listTree()).files.get('note.bin')!;
+  // Drive's created time is usable and earlier, so only the Android rule stops taking it.
+  f.adapter.ctime = Date.UTC(2021, 0, 2);
+  (driveFile as any).properties = { gsyncCreatedTime: '2020-01-02T03:04:05.000Z' };
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: mtime, localSize: bytes.length, remoteTime: driveFile.modifiedTime } };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.retimed, 0);
+    assert.equal(f.uploaded.length, 0);
+    assert.equal((await f.adapter.stat('note.bin'))!.mtime, mtime);
+    assert.equal(f.adapter.ctime, Date.UTC(2021, 0, 2));
+    assert.equal(state['note.bin'].remoteCtime, '2020-01-02T03:04:05.000Z');
+  } finally { f.restore(); }
+});
+test('Android does not send its own earlier created time, and remembers Drive\'s', async () => {
+  const f = await syncFixture(bytes);
+  const mtime = (await f.adapter.stat('note.bin'))!.mtime;
+  const driveFile = (await f.drive.listTree()).files.get('note.bin')!;
+  // The local created time is usable and earlier, so only the Android rule stops sending it.
+  f.adapter.ctime = Date.UTC(2019, 0, 2);
+  (driveFile as any).properties = { gsyncCreatedTime: '2020-01-02T03:04:05.000Z' };
+  const state: any = { 'note.bin': { remoteId: 'test', remoteRev: remote.md5Checksum, localMtime: mtime, localSize: bytes.length, remoteTime: driveFile.modifiedTime } };
+  try {
+    // The fixture's Drive has no setCreatedTime: a call would end in an error.
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, state, hooks);
+    assert.deepEqual(result.errors, []);
+    assert.equal(result.retimed, 0);
+    assert.equal(f.uploaded.length, 0);
+    assert.equal((await f.adapter.stat('note.bin'))!.mtime, mtime);
+    assert.equal(state['note.bin'].remoteCtime, '2020-01-02T03:04:05.000Z');
+  } finally { f.restore(); }
+});
+test('Android uploads a conflict copy with Drive\'s created time, and the original without one', async () => {
+  const local = new Uint8Array([1, 2, 3]);
+  const f = await syncFixture(local);
+  f.adapter.ctime = Date.UTC(2019, 0, 2);
+  const driveFile = (await f.drive.listTree()).files.get('note.bin')!;
+  (driveFile as any).properties = { gsyncCreatedTime: '2020-01-02T03:04:05.000Z' };
+  try {
+    const result = await runSync({ vault: f.vault } as any, f.drive as any, settings, {}, hooks);
+    assert.deepEqual(result.errors, []);
+    assert.deepEqual(result.conflicts, ['note.bin']);
+    assert.equal(f.uploaded[0].target.createdTime, '2020-01-02T03:04:05.000Z', 'the copy');
+    assert.equal('createdTime' in f.uploaded[1].target, false, 'the original');
+  } finally { f.restore(); }
 });
 test('initial download installs bytes and records only complete transfer',async()=>{
  const f=await syncFixture();const state:any={};
@@ -354,7 +428,7 @@ for(const android of [true,false])test(`SHA match skips cloud contents on ${andr
  try{
   const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,{...hooks,transfer:p=>phases.push(p.phase)});
   assert.deepEqual(result.errors,[]);assert.deepEqual(result.conflicts,[]);assert.equal(f.counts().downloads,0);assert.equal(f.counts().metadata,1);
-  assert.deepEqual(state['note.bin'],{remoteId:'test',remoteRev:remote.md5Checksum,localMtime:(await f.adapter.stat('note.bin'))!.mtime,localSize:bytes.length});
+  assert.deepEqual(state['note.bin'],{remoteId:'test',remoteRev:remote.md5Checksum,localMtime:(await f.adapter.stat('note.bin'))!.mtime,localSize:bytes.length,remoteTime:remote.modifiedTime});
   assert.ok(phases.includes('hash'));assert.equal(f.uploaded.length,0);
  }finally{Platform.isAndroidApp=true;f.restore();}
 });
