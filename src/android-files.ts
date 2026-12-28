@@ -58,11 +58,25 @@ export class AppendMismatchError extends Error {
   }
 }
 
+/**
+ * Invisible format characters (Unicode category Cf), such as the zero width joiner inside
+ * composite emoji. Installing a file with adapter.copy dropped U+200D from its name on Android
+ * (GitHub issue #14), while writing it through the vault keeps the name.
+ */
+export const hasFormatCharacters = (path: string) => /\p{Cf}/u.test(path);
+
+/** Writes a whole file through the vault API (vault.createBinary or vault.modifyBinary). */
+export type VaultWrite = (path: string, data: ArrayBuffer) => Promise<void>;
+
 /** Only public adapter APIs. Staging files stay under the excluded config directory. */
 export class AndroidFiles {
   private root: string;
   readonly blockedPaths = new Set<string>();
-  constructor(private adapter: DataAdapter, configDir: string) {
+  /**
+   * `vaultWrite` installs files whose path has invisible format characters (see
+   * hasFormatCharacters) and that are small enough for one native write.
+   */
+  constructor(private adapter: DataAdapter, configDir: string, private vaultWrite?: VaultWrite) {
     this.root = `${configDir}/plugins/gsync/transfers`;
     if (typeof adapter.appendBinary !== 'function') throw new Error('Android streaming requires Obsidian 1.12.3 or later');
   }
@@ -192,6 +206,19 @@ export class AndroidFiles {
       },
       install: async (target, expected) => {
         await this.assertUnchanged(target, expected);
+        const stagedSize = (await this.adapter.stat(path))?.size;
+        if (this.vaultWrite && hasFormatCharacters(target) && stagedSize !== undefined && stagedSize < ADAPTER_SINGLE_WRITE_BYTES) {
+          // Issue #14: adapter.copy loses characters such as U+200D from the name. Below
+          // ADAPTER_SINGLE_WRITE_BYTES the vault writes the file in one native call, the same way
+          // Obsidian saves a note, so it needs no journal and no append.
+          const data = await this.adapter.readBinary(path);
+          if (data.byteLength !== stagedSize) throw new Error('Incomplete staged file');
+          await this.assertUnchanged(target, expected);
+          await this.vaultWrite(target, data);
+          if ((await this.settledSize(target, stagedSize)) !== stagedSize) throw new Error('Incomplete installed file');
+          await this.adapter.rmdir(dir, true).catch(() => undefined);
+          return;
+        }
         const parent = target.split('/').slice(0, -1).join('/');
         if (parent) await this.mkdir(parent);
         // Copying preserves the visible TFile identity; renaming it into a hidden
