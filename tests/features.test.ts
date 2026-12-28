@@ -98,6 +98,7 @@ function fakeDrive(initial: Record<string, string>) {
     },
     download: async (id: string) => { const [path, f] = byId(id); calls.downloads.push(path); return f.bytes.slice().buffer; },
     getFile: async (id: string) => meta(byId(id)[0]),
+    fileStatus: async (id: string) => ({ exists: [...files.values()].some((f) => f.id === id), trashed: false, parents: [] as string[] }),
     createFile: async (name: string, parent: string, data: ArrayBuffer) => {
       const path = `${parent}/${name}`;
       files.set(path, { id: `f${++n}`, bytes: new Uint8Array(data.slice(0)), v: 1 });

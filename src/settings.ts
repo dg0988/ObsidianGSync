@@ -29,6 +29,11 @@ export interface GSyncSettings {
   autoSyncMinutes: number;
   syncOnStartup: boolean;
   propagateDeletes: boolean;
+  /**
+   * A sync that would delete more files than this (both sides together) deletes none and says so.
+   * 0 = no limit.
+   */
+  maxDeletesPerSync: number;
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
@@ -54,6 +59,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   autoSyncMinutes: 10,
   syncOnStartup: true,
   propagateDeletes: true,
+  maxDeletesPerSync: 50,
   excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
@@ -279,6 +285,19 @@ export class GSyncSettingTab extends PluginSettingTab {
       .addToggle((t) =>
         t.setValue(s.propagateDeletes).onChange(async (v) => {
           s.propagateDeletes = v;
+          await this.plugin.saveAll();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Deletion limit")
+      .setDesc(
+        "A sync that would delete more files than this (on this device and in Drive together), or delete everything on one side, deletes nothing and tells you. " +
+          "Run \"Sync now, allowing deletions\" from the command palette to go ahead once. 0 = no limit."
+      )
+      .addText((t) =>
+        t.setValue(String(s.maxDeletesPerSync)).onChange(async (v) => {
+          s.maxDeletesPerSync = Math.max(0, parseInt(v, 10) || 0);
           await this.plugin.saveAll();
         })
       );

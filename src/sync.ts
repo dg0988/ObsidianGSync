@@ -57,6 +57,8 @@ export interface SyncResult {
   skipped: string[];
   /** Local edits/new files in read-only folders that were not uploaded. */
   readOnlyKept: string[];
+  /** Deletions not made because of the deletion limit (see SyncOptions.allowDeletions). */
+  heldDeletions?: number;
 }
 
 /** One vault folder <-> one Drive folder. The main pair covers the whole vault (prefix ""). */
@@ -79,6 +81,15 @@ export interface SyncHooks {
   /** While the Drive folder is being listed: folders listed so far and items found. */
   scanning?: (folders: number, items: number) => void;
 }
+
+/** Choices for one sync run. */
+export interface SyncOptions {
+  /** The user ran "Sync now, allowing deletions": the deletion limit doesn't apply this time. */
+  allowDeletions?: boolean;
+}
+
+/** The deletion limit when the setting is missing (settings saved by older versions). */
+export const DEFAULT_DELETION_LIMIT = 50;
 
 const rev = (f: RemoteFile) => f.md5Checksum ?? f.modifiedTime;
 
@@ -161,7 +172,8 @@ export async function runSync(
   settings: GSyncSettings,
   state: SyncState,
   hooks: SyncHooks,
-  scope: SyncScope = { localPrefix: "", remotePath: settings.remoteFolder, otherPrefixes: [], readOnly: false }
+  scope: SyncScope = { localPrefix: "", remotePath: settings.remoteFolder, otherPrefixes: [], readOnly: false },
+  options: SyncOptions = {}
 ): Promise<SyncResult> {
   const vault = app.vault;
   const res: SyncResult = { uploaded: 0, downloaded: 0, retimed: 0, deletedLocal: 0, deletedRemote: 0, conflicts: [], errors: [], warnings: [], skipped: [], readOnlyKept: [] };
@@ -185,7 +197,10 @@ export async function runSync(
   const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir, vaultWrite) : null;
   if (android) res.warnings.push(...await android.recover());
 
-  const rootId = await drive.ensureFolderPath(scope.remotePath);
+  // Once this folder has synced, a missing Drive folder is not created again: an empty new folder
+  // would make every synced file look deleted in Drive, and the next step would trash them here.
+  const hasHistory = Object.keys(state).some(inScope);
+  const rootId = await drive.ensureFolderPath(scope.remotePath, { create: !hasHistory });
   // Don't walk Drive folders this pair will never sync: excluded ones (node_modules/ ...) and
   // vault folders that belong to other pairs.
   const listed: RemoteTree = await drive.listTree(rootId, {
@@ -200,6 +215,18 @@ export async function runSync(
   const tree: RemoteTree = { files: new Map(), folders: new Map(), warnings: listed.warnings };
   for (const [rel, f] of listed.files) tree.files.set(toVault(rel), f);
   for (const [rel, id] of listed.folders) tree.folders.set(toVault(rel), id);
+  // Two Drive files at one path: keep using the one this device synced last time, so the choice
+  // doesn't flip between syncs and replace the local file with the other copy.
+  for (const [rel, extras] of listed.duplicates ?? []) {
+    const path = toVault(rel);
+    const s = state[path];
+    if (!s || tree.files.get(path)?.id === s.remoteId) continue;
+    const mine = extras.find((f) => f.id === s.remoteId);
+    if (mine) tree.files.set(path, mine);
+  }
+  /** Every Drive file id the listing found, and every folder id in the synced folder. */
+  const listedIds = new Set<string>([...tree.files.values(), ...[...(listed.duplicates?.values() ?? [])].flat()].map((f) => f.id));
+  const treeFolderIds = new Set<string>(tree.folders.values());
 
   const local = new Map<string, TFile>();
   for (const f of vault.getFiles()) if (inScope(f.path) && !isExcluded(f.path, rules, configDir)) local.set(f.path, f);
@@ -568,13 +595,18 @@ export async function runSync(
       else { await downloadLocal(path, r); await record(path, r); res.downloaded++; }
     } else if (l && !r) {
       if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
-        await app.fileManager.trashFile(l); // removed in Drive -> remove here
-        delete state[path];
-        res.deletedLocal++;
-      } else {
-        delete state[path];
-        res.readOnlyKept.push(path); // new local file: stays on this device only
+        if (holdDeletions) { held++; return; }
+        const gone = await driveCopyGone(s);
+        if (gone === "missed") { res.errors.push(`${path}: ${MISSED}`); return; }
+        if (gone === "gone") {
+          await app.fileManager.trashFile(l); // removed in Drive -> remove here
+          delete state[path];
+          res.deletedLocal++;
+          return;
+        }
       }
+      delete state[path];
+      res.readOnlyKept.push(path); // new local file, or moved out of the folder in Drive: stays on this device only
     } else if (!l && r) {
       await downloadLocal(path, r); // also restores files deleted on this device
       await record(path, r);
@@ -654,8 +686,48 @@ export async function runSync(
     res.conflicts.push(path);
   };
 
+  /**
+   * The listing no longer shows a file this device synced. Before deleting the local copy, ask
+   * Drive about the file itself, because a listing can miss files:
+   * "gone": trashed, deleted, or listed at another path in the synced folder (renamed or moved);
+   * "missed": Drive still has it in the synced folder, so the listing missed it;
+   * "moved out": Drive still has it, outside the synced folder.
+   */
+  const driveCopyGone = async (s: SyncRecord): Promise<"gone" | "missed" | "moved out"> => {
+    if (listedIds.has(s.remoteId)) return "gone";
+    const status = await drive.fileStatus(s.remoteId);
+    if (!status.exists || status.trashed) return "gone";
+    if (status.parents.some((p) => treeFolderIds.has(p))) return "missed";
+    return "moved out";
+  };
+  const MISSED = "Drive still has this file, but its folder listing left it out. Nothing was deleted; the next sync tries again.";
+
   // ---- main pass ----------------------------------------------------------
   const paths = Array.from(new Set([...local.keys(), ...[...remote.keys()].filter(inScope), ...Object.keys(state).filter(inScope)])).sort();
+
+  // ---- deletion limit -----------------------------------------------------
+  // Count the deletions this sync could make before making any. Too many at once, or emptying
+  // one side, usually means something went wrong (a vault that didn't load, a Drive folder that
+  // was emptied or swapped), not that the user deleted it all: then nothing is deleted.
+  let plannedLocal = 0, plannedRemote = 0;
+  if (settings.propagateDeletes) {
+    for (const path of paths) {
+      const s = state[path];
+      if (!s || isExcluded(path, rules, configDir)) continue;
+      const l = local.get(path), r = remote.get(path);
+      if (maxBytes > 0 && ((l && l.stat.size > maxBytes) || (r && Number(r.size ?? 0) > maxBytes))) continue;
+      if (l && !r) plannedLocal++;
+      else if (!l && r && !scope.readOnly && rev(r) === s.remoteRev) plannedRemote++;
+    }
+  }
+  const plannedDeletes = plannedLocal + plannedRemote;
+  const rawLimit = Number(settings.maxDeletesPerSync ?? DEFAULT_DELETION_LIMIT);
+  const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.floor(rawLimit)) : DEFAULT_DELETION_LIMIT;
+  const emptyLocal = plannedRemote > 1 && local.size === 0;
+  const emptyRemote = plannedLocal > 1 && ![...remote.keys()].some(inScope);
+  const holdDeletions = !options.allowDeletions && plannedDeletes > 0 &&
+    ((limit > 0 && plannedDeletes > limit) || emptyLocal || emptyRemote);
+  let held = 0;
 
   const work = () => res.uploaded + res.downloaded + res.retimed + res.deletedLocal + res.deletedRemote + res.conflicts.length;
   let lastCheckpointWork = 0;
@@ -713,17 +785,41 @@ export async function runSync(
           res.retimed++;
         }
       } else if (l && !r) {
+        let gone: "gone" | "missed" | "moved out" | null = null;
         if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
+          if (holdDeletions) { held++; continue; }
+          gone = await driveCopyGone(s);
+        }
+        if (gone === "gone") {
           await app.fileManager.trashFile(l); // deleted in Drive -> delete here
           delete state[path];
           res.deletedLocal++;
+        } else if (gone === "missed") {
+          res.errors.push(`${path}: ${MISSED}`);
         } else {
+          // A new local file, an edited one, or one moved out of the synced folder in Drive:
+          // upload it as a new file.
+          if (gone === "moved out") delete state[path];
           const created = await uploadLocal(path);
           await record(path, created);
           res.uploaded++;
         }
       } else if (!l && r) {
         if (s && settings.propagateDeletes && rev(r) === s.remoteRev) {
+          if (holdDeletions) { held++; continue; }
+          // Obsidian's file list can lag behind the disk: a file that's there was not deleted.
+          if (await vault.adapter.exists(path)) {
+            res.errors.push(`${path}: Obsidian hasn't listed this file yet. Nothing was deleted; the next sync tries again.`);
+            continue;
+          }
+          // The listing may be minutes old: another device may have changed the file since.
+          const fresh = await drive.getFile(r.id);
+          if (rev(fresh) !== s.remoteRev) {
+            await downloadLocal(path, fresh);
+            await record(path, fresh);
+            res.downloaded++;
+            continue;
+          }
           await drive.trash(r.id); // deleted here -> move to Drive trash
           delete state[path];
           res.deletedRemote++;
@@ -740,5 +836,15 @@ export async function runSync(
     }
   }
   hooks.progress(paths.length, paths.length, work());
+  if (held) {
+    const why = emptyLocal ? "this device has no files in this folder"
+      : emptyRemote ? "the Drive folder has no files"
+      : `that is more than the deletion limit of ${limit}`;
+    res.errors.unshift(
+      `${scope.remotePath || "Drive folder"}: nothing was deleted. This sync would delete up to ${plannedLocal} file(s) on this device and ${plannedRemote} in Drive, and ${why}. ` +
+        "Everything else synced. If you meant to delete them, run \"Sync now, allowing deletions\" from the command palette."
+    );
+  }
+  res.heldDeletions = held;
   return res;
 }

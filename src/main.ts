@@ -4,7 +4,7 @@ import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignI
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
-import { runSync, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
+import { runSync, SyncOptions, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { compactNotice, isNoticeMode, reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
@@ -131,6 +131,11 @@ export default class GSyncPlugin extends Plugin {
 
     this.addRibbonIcon("refresh-cw", "Sync with Google Drive", () => void this.sync(false));
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.sync(false) });
+    this.addCommand({
+      id: "sync-now-allowing-deletions",
+      name: "Sync now, allowing deletions",
+      callback: () => void this.sync(false, { allowDeletions: true }),
+    });
 
     this.addCommand({ id: "show-sync-progress", name: "Show sync progress", callback: () => this.showSyncProgress() });
     this.addCommand({ id: "show-last-sync-report", name: "Show last sync report", callback: () => this.showLastReport() });
@@ -288,7 +293,7 @@ export default class GSyncPlugin extends Plugin {
     return problems;
   }
 
-  private async syncAllFolders(quiet: boolean): Promise<SyncTotal> {
+  private async syncAllFolders(quiet: boolean, options: SyncOptions): Promise<SyncTotal> {
     const s = this.settings;
     this.drive.resetCache();
     const total: SyncTotal = {
@@ -347,10 +352,11 @@ export default class GSyncPlugin extends Plugin {
 
     for (const job of jobs) {
       try {
-        const rootId = await this.drive.ensureFolderPath(job.scope.remotePath);
+        // A folder that synced before is not created again (see runSync).
+        const rootId = await this.drive.ensureFolderPath(job.scope.remotePath, { create: Object.keys(job.state()).length === 0 });
         const access = await this.drive.folderAccess(rootId);
         this.access.set(job.id, access);
-        add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit }));
+        add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit }, options));
         if (job.id === "main" && s.configSync.enabled) {
           if (!access.canEdit) {
             total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
@@ -387,7 +393,7 @@ export default class GSyncPlugin extends Plugin {
     return total;
   }
 
-  async sync(quiet: boolean) {
+  async sync(quiet: boolean, options: SyncOptions = {}) {
     if (this.syncing) {
       if (!quiet) new Notice("Sync already running.");
       return;
@@ -405,7 +411,7 @@ export default class GSyncPlugin extends Plugin {
     this.activeProgress = new SyncProgress();
     this.renderProgress(true, !quiet);
     try {
-      const r = await this.syncAllFolders(quiet);
+      const r = await this.syncAllFolders(quiet, options);
       this.syncInProgress = false;
       await this.saveAll();
       this.lastReport = { finishedAt: new Date(), notes: { skipped: r.skipped, errors: r.errors }, settings: r.settings, settingsNotRun: r.settingsNotRun };
