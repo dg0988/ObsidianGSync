@@ -1,7 +1,7 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type GSyncPlugin from "./main";
 import { DEFAULT_REDIRECT } from "./auth";
-import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
+import { DEFAULT_TRANSFER_CHUNK_MIB, MAX_FILES_AT_ONCE, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
 import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 import { isSharedDrivePath } from "./drive";
 import { appendTeamsLink, TEAMS_NEEDED } from "./teams-offer";
@@ -37,6 +37,8 @@ export interface GSyncSettings {
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
+  /** Files synced at the same time on desktop and iPhone/iPad; 0 = Auto (Android: always 1). */
+  filesAtOnce: number;
   /** How much GSync says when a sync finishes. */
   notices: NoticeMode;
   /** Extra vault folders, each synced with its own Drive folder. */
@@ -63,6 +65,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
+  filesAtOnce: 0,
   notices: "all",
   pairs: [],
   configSync: { ...DEFAULT_CONFIG_SYNC },
@@ -330,6 +333,19 @@ export class GSyncSettingTab extends PluginSettingTab {
         for (const size of TRANSFER_CHUNK_OPTIONS_MIB) dropdown.addOption(String(size), String(size));
         dropdown.setValue(String(normalizeTransferChunkSizeMiB(s.transferChunkSizeMiB))).onChange(async (value) => {
           s.transferChunkSizeMiB = normalizeTransferChunkSizeMiB(Number(value));
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Files at once")
+      .setDesc("How many files sync at the same time. More is faster on big vaults; 1 syncs one file at a time. Auto is 4 on desktop and 2 on iPhone and iPad. Android always syncs one at a time.")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("0", "Auto");
+        for (let n = 1; n <= MAX_FILES_AT_ONCE; n++) dropdown.addOption(String(n), String(n));
+        const current = Math.floor(Number(s.filesAtOnce ?? 0));
+        dropdown.setValue(String(current >= 1 && current <= MAX_FILES_AT_ONCE ? current : 0)).onChange(async (value) => {
+          s.filesAtOnce = Math.max(0, Math.min(MAX_FILES_AT_ONCE, Math.floor(Number(value)) || 0));
           await this.plugin.saveAll();
         });
       });

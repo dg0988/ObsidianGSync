@@ -3,7 +3,7 @@ import { DriveClient, RemoteFile, RemoteTree } from "./drive";
 import { GSyncSettings } from "./settings";
 import type { TransferProgress } from "./progress";
 import { AndroidFiles } from "./android-files";
-import { transferChunkBytes } from "./transfer-settings";
+import { filesAtOnce, transferChunkBytes } from "./transfer-settings";
 import { assertLocalUnchanged, sameStat, Snapshot } from "./local-files";
 import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
@@ -270,28 +270,51 @@ export async function runSync(
     if (ctimeNote === "tried" || taken || couldNotSet) state[path].remoteCtime = remoteCtime;
   };
 
+  /** Drive folders being created, so two files going to one new folder don't create it twice. */
+  const creatingRemote = new Map<string, Promise<string>>();
   const ensureRemoteParent = async (path: string): Promise<string> => {
     const parts = toRemote(path).split("/").slice(0, -1);
     let cur = prefix;
     let parentId = tree.folders.get(prefix) as string;
     for (const p of parts) {
       cur = cur ? `${cur}/${p}` : p;
-      let id = tree.folders.get(cur);
+      const key = cur;
+      let id = tree.folders.get(key);
       if (!id) {
-        id = await drive.createFolder(p, parentId);
-        tree.folders.set(cur, id);
+        let pending = creatingRemote.get(key);
+        if (!pending) {
+          pending = drive.createFolder(p, parentId).then((created) => {
+            tree.folders.set(key, created);
+            return created;
+          });
+          creatingRemote.set(key, pending);
+          pending.catch(() => creatingRemote.delete(key));
+        }
+        id = await pending;
       }
       parentId = id;
     }
     return parentId;
   };
 
+  /** Local folders being created, for the same reason. */
+  const creatingLocal = new Map<string, Promise<void>>();
   const ensureLocalParent = async (path: string) => {
     const parts = path.split("/").slice(0, -1);
     let cur = "";
     for (const p of parts) {
       cur = cur ? `${cur}/${p}` : p;
-      if (!vault.getAbstractFileByPath(cur)) await vault.createFolder(cur);
+      const key = cur;
+      if (vault.getAbstractFileByPath(key)) continue;
+      let pending = creatingLocal.get(key);
+      if (!pending) {
+        pending = vault.createFolder(key).then(() => undefined, (e: unknown) => {
+          // Another file's sync may have made it in the meantime.
+          if (!vault.getAbstractFileByPath(key)) throw e;
+        }).finally(() => creatingLocal.delete(key));
+        creatingLocal.set(key, pending);
+      }
+      await pending;
     }
   };
 
@@ -501,7 +524,17 @@ export async function runSync(
    * (or Drive has none). Send it as metadata only, keeping Drive's modified time.
    * Returns true when Drive's created time was set.
    */
-  const pushCreatedTime = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
+  /**
+   * Created times are sent one file at a time, even while other files sync in parallel: when
+   * Drive moves a modified time, sending stops at that file and no other file is hit.
+   */
+  let ctimeQueue: Promise<unknown> = Promise.resolve();
+  const pushCreatedTime = (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
+    const run = ctimeQueue.then(() => pushCreatedTimeNow(path, l, r, s));
+    ctimeQueue = run.catch(() => undefined);
+    return run;
+  };
+  const pushCreatedTimeNow = async (path: string, l: TFile, r: RemoteFile, s: SyncRecord): Promise<boolean> => {
     if (settings.createdTimesStopped) return false;
     if (s.ctimeFromDownload) return false;
     // Drive's times changed and this device left them for a later sync (see followRemoteTimes).
@@ -734,38 +767,31 @@ export async function runSync(
   let lastCheckpointAt = Date.now();
   let done = 0;
 
-  for (const path of paths) {
-    done++;
-    hooks.progress(done - 1, paths.length, work());
-    // Save progress every 10 transfers or 5 seconds.
-    if (work() - lastCheckpointWork >= 10 || (work() > lastCheckpointWork && Date.now() - lastCheckpointAt > 5000)) {
-      await hooks.checkpoint();
-      lastCheckpointWork = work();
-      lastCheckpointAt = Date.now();
-    }
-    if (isExcluded(path, rules, configDir)) continue;
+  /** Sync one path. Errors are kept per file, so one bad file doesn't stop the others. */
+  const syncPath = async (path: string): Promise<void> => {
+    if (isExcluded(path, rules, configDir)) return;
     if (android?.blockedPaths.has(path)) {
       res.errors.push(`${path}: interrupted transfer needs recovery before syncing`);
-      continue;
+      return;
     }
     try {
       const l = local.get(path);
       const r = remote.get(path);
       if (maxBytes > 0 && ((l && l.stat.size > maxBytes) || (r && Number(r.size ?? 0) > maxBytes))) {
         res.skipped.push(path);
-        continue;
+        return;
       }
       const s = state[path];
 
       if (scope.readOnly) {
         await syncReadOnly(path, l, r, s);
-        continue;
+        return;
       }
 
       if (l && r) {
         if (!s) {
           await resolveBothChanged(path, l, r); // first time we've seen both: compare contents
-          continue;
+          return;
         }
         const lChanged = await localChangedSince(l, s);
         const rChanged = rev(r) !== s.remoteRev || r.id !== s.remoteId;
@@ -787,7 +813,7 @@ export async function runSync(
       } else if (l && !r) {
         let gone: "gone" | "missed" | "moved out" | null = null;
         if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
-          if (holdDeletions) { held++; continue; }
+          if (holdDeletions) { held++; return; }
           gone = await driveCopyGone(s);
         }
         if (gone === "gone") {
@@ -806,11 +832,11 @@ export async function runSync(
         }
       } else if (!l && r) {
         if (s && settings.propagateDeletes && rev(r) === s.remoteRev) {
-          if (holdDeletions) { held++; continue; }
+          if (holdDeletions) { held++; return; }
           // Obsidian's file list can lag behind the disk: a file that's there was not deleted.
           if (await vault.adapter.exists(path)) {
             res.errors.push(`${path}: Obsidian hasn't listed this file yet. Nothing was deleted; the next sync tries again.`);
-            continue;
+            return;
           }
           // The listing may be minutes old: another device may have changed the file since.
           const fresh = await drive.getFile(r.id);
@@ -818,7 +844,7 @@ export async function runSync(
             await downloadLocal(path, fresh);
             await record(path, fresh);
             res.downloaded++;
-            continue;
+            return;
           }
           await drive.trash(r.id); // deleted here -> move to Drive trash
           delete state[path];
@@ -834,7 +860,34 @@ export async function runSync(
     } catch (e) {
       res.errors.push(`${path}: ${(e as Error).message}`);
     }
-  }
+  };
+
+  /** Save progress every 10 transfers or 5 seconds, one save at a time. */
+  let saving: Promise<void> | null = null;
+  const checkpoint = async () => {
+    if (saving) return saving;
+    if (!(work() - lastCheckpointWork >= 10 || (work() > lastCheckpointWork && Date.now() - lastCheckpointAt > 5000))) return;
+    lastCheckpointWork = work();
+    lastCheckpointAt = Date.now();
+    saving = hooks.checkpoint().finally(() => { saving = null; });
+    return saving;
+  };
+
+  // Several files at once: most of a sync is waiting on Drive. Android stages each transfer
+  // through its own recovery journal, so it keeps one file at a time.
+  const concurrency = android ? 1 : filesAtOnce(settings.filesAtOnce, Platform.isMobile === true);
+  let next = 0;
+  const worker = async () => {
+    while (next < paths.length) {
+      const path = paths[next++];
+      done++;
+      hooks.progress(done - 1, paths.length, work());
+      await checkpoint();
+      await syncPath(path);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, worker));
+  await saving;
   hooks.progress(paths.length, paths.length, work());
   if (held) {
     const why = emptyLocal ? "this device has no files in this folder"
