@@ -39,8 +39,8 @@ export interface GSyncSettings {
   configSync: ConfigSyncSettings;
   /**
    * Set when Drive would not keep a modified time put back after setting a created time.
-   * Created times are then no longer sent from this device, so no more files get a wrong
-   * modified time. Not shown in the settings tab.
+   * Created times are then no longer sent on their own from this device, so no more files get a wrong
+   * modified time. The settings tab has a button to undo it, shown only while it is set.
    */
   createdTimesStopped?: boolean;
 }
@@ -172,8 +172,26 @@ export class GSyncSettingTab extends PluginSettingTab {
             } finally {
               b.setDisabled(false).setButtonText("Sync now");
             }
+            // The sync may have stopped created times: show the row that undoes it.
+            if (s.createdTimesStopped) this.refresh();
           })
       );
+
+    if (s.createdTimesStopped) {
+      new Setting(containerEl)
+        .setName("Created times")
+        .setDesc(
+          "No longer sent on their own from this device, because Drive once moved a file's modified time when only its created time was set. " +
+            "Uploads still send them. \"Send again\" lets syncs send them on their own again, until Drive moves a modified time again."
+        )
+        .addButton((b) =>
+          b.setButtonText("Send again").onClick(async () => {
+            s.createdTimesStopped = false;
+            await this.plugin.saveAll();
+            this.refresh();
+          })
+        );
+    }
 
     const main = new Setting(containerEl)
       .setName("Google Drive folder")

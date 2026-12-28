@@ -696,6 +696,7 @@ test('when Drive will not keep a modified time put back, sending created times s
   const { d, stopped } = await putBackIgnored();
   assert.equal(stopped.errors.length, 1);
   assert.match(stopped.errors[0], /did not keep the modified time/);
+  assert.match(stopped.errors[0], /see "Created times" in GSync's settings/, 'the user sees this error, not the warning');
   assert.deepEqual(d.sent.map((s) => s.path), ['Notes/a.md'], 'b.md was not touched');
 });
 
@@ -715,7 +716,24 @@ test('once created times are stopped, one warning for the whole sync says upload
   assert.deepEqual(later.warnings, [], 'not repeated by each folder pair');
   assert.deepEqual(syncWideWarnings(ownSettings), [CREATED_TIMES_STOPPED_WARNING]);
   assert.match(CREATED_TIMES_STOPPED_WARNING, /Uploads still send them/);
-  assert.match(CREATED_TIMES_STOPPED_WARNING, /close Obsidian, then set createdTimesStopped under "settings" to false/);
+  assert.match(CREATED_TIMES_STOPPED_WARNING, /press "Send again" next to "Created times" in GSync's settings/);
+});
+
+test('once the stop is undone, the next sync sends created times on their own again', async () => {
+  const { d, run, ownSettings } = await putBackIgnored();
+  ownSettings.createdTimesStopped = false;
+  d.sent.length = 0;
+  await run();
+  assert.deepEqual(d.sent.map((s) => [s.call, s.path]), [['metadata', 'Notes/b.md']]);
+});
+
+test('if Drive moves a modified time again after the stop is undone, created times stop again', async () => {
+  const { run, ownSettings } = await putBackIgnored();
+  ownSettings.createdTimesStopped = false;
+  const again = await run();
+  assert.equal(again.errors.length, 1);
+  assert.match(again.errors[0], /b\.md.*did not keep the modified time/);
+  assert.equal(ownSettings.createdTimesStopped, true);
 });
 
 test('without a stop, a sync has no created-time warning', () => {
