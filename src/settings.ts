@@ -352,10 +352,10 @@ export class GSyncSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Sync settings and plugins")
       .setDesc(
-        "Keeps Obsidian settings, themes and community plugins the same on every device, using the " +
-          "vault's config folder inside the whole-vault Drive folder. The first time you turn this on, " +
-          "this device takes the settings already in Drive. GSync's own settings and each device's window " +
-          "layout are never synced. Restart Obsidian after changes arrive."
+        "Syncs the vault's config folder through the whole-vault Drive folder. Choose below which " +
+          "settings, appearance and plugin data are included. The first time you turn this on, this device " +
+          "takes the settings already in Drive. GSync's own settings and each device's window layout are " +
+          "never synced. Restart Obsidian after changes arrive."
       )
       .addToggle((t) =>
         t.setValue(c.enabled).onChange(async (v) => {
@@ -377,8 +377,18 @@ export class GSyncSettingTab extends PluginSettingTab {
         );
     toggle("core", "Core settings and hotkeys", "Editor, files and links, hotkeys, core plugins and their options.");
     toggle("appearance", "Appearance", "Theme choice, installed themes and CSS snippets.");
-    toggle("pluginList", "Enabled plugins list", "Which community plugins are turned on.");
-    toggle("plugins", "Installed plugins", "Community plugins and their settings.");
+    toggle("pluginList", "Enabled plugins list", "Which community plugins are turned on (community-plugins.json). Separate from the plugin files below, so a plugin can be shared but turned on only on some devices.");
+    toggle("plugins", "Installed plugins", "The plugin folders themselves: each plugin's files and its settings. Off: no plugin folders sync.");
+    new Setting(containerEl)
+      .setName("Only sync these plugins")
+      .setDesc("Optional. One plugin folder name per line. When this has names, installed plugins syncs only these folders; leave it empty to sync every plugin.")
+      .addTextArea((t) => {
+        t.inputEl.rows = 4;
+        t.setPlaceholder("One per line, e.g. templater-obsidian").setValue(c.onlyPlugins).onChange(async (v) => {
+          c.onlyPlugins = v;
+          await this.plugin.saveAll();
+        });
+      });
     new Setting(containerEl)
       .setName("Keep these plugins separate")
       .setDesc("One plugin folder name per line (as in the config folder's plugins/ folder). These plugins, and whether they're turned on, stay separate on each device.")

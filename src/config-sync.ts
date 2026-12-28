@@ -21,6 +21,11 @@ export interface ConfigSyncSettings {
   plugins: boolean;
   /** Plugin folder names (one per line) that stay separate on each device. */
   excludedPlugins: string;
+  /**
+   * Plugin folder names (one per line). When any are listed, "Installed plugins" syncs only these
+   * folders (GitHub issue #20). Which plugins are turned on still follows `pluginList`.
+   */
+  onlyPlugins: string;
 }
 
 export const DEFAULT_CONFIG_SYNC: ConfigSyncSettings = {
@@ -30,6 +35,7 @@ export const DEFAULT_CONFIG_SYNC: ConfigSyncSettings = {
   pluginList: true,
   plugins: true,
   excludedPlugins: "",
+  onlyPlugins: "",
 };
 
 /** Plugins that must never be synced: GSync's own sign-in data and per-device state live there. */
@@ -45,6 +51,12 @@ export function parsePluginList(raw: string): string[] {
     .split("\n")
     .map((s) => s.trim().replace(/^plugins\//, "").replace(/\/+$/, ""))
     .filter((s) => s && !s.startsWith("#"));
+}
+
+/** Whether a plugin folder is left out by a non-empty "Only sync these plugins" list. */
+export function notInOnlyList(id: string, cfg: ConfigSyncSettings): boolean {
+  const only = parsePluginList(cfg.onlyPlugins ?? "");
+  return only.length > 0 && !only.includes(id);
 }
 
 export function localPlugins(cfg: ConfigSyncSettings): Set<string> {
@@ -69,7 +81,7 @@ export function configCategory(rel: string, cfg: ConfigSyncSettings): ConfigCate
   } else if (parts[0] === "themes" || parts[0] === "snippets") {
     cat = "appearance";
   } else if (parts[0] === "plugins" && parts.length >= 3) {
-    if (localPlugins(cfg).has(parts[1])) return null;
+    if (localPlugins(cfg).has(parts[1]) || notInOnlyList(parts[1], cfg)) return null;
     cat = "plugins";
   }
   return cat && cfg[cat] ? cat : null;
@@ -108,6 +120,7 @@ export function notSyncedReason(rel: string, cfg: ConfigSyncSettings): { key: st
     const key = cat === "plugins" ? `plugins/${parts[1]}` : parts[0] === "themes" || parts[0] === "snippets" ? parts[0] : rel;
     return { key, reason: `"${CATEGORY_NAMES[cat]}" is turned off in GSync's settings sync options` };
   }
+  if (cat === "plugins" && notInOnlyList(parts[1], cfg)) return { key: `plugins/${parts[1]}`, reason: 'not listed in "Only sync these plugins"' };
   return null;
 }
 
