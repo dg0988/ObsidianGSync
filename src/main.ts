@@ -4,6 +4,7 @@ import { exchangeCode, isPendingValid, PendingAuth, prepareSignIn, PreparedSignI
 import { DriveClient, FolderAccess, isSharedDrivePath } from "./drive";
 import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
+import { CacheStore, RemoteCache } from "./remote-cache";
 import { runSync, SyncOptions, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
 import { compactNotice, isNoticeMode, reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
@@ -132,6 +133,11 @@ export default class GSyncPlugin extends Plugin {
     this.addRibbonIcon("refresh-cw", "Sync with Google Drive", () => void this.sync(false));
     this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.sync(false) });
     this.addCommand({
+      id: "sync-now-full-listing",
+      name: "Sync now, listing every Drive folder",
+      callback: () => void this.sync(false, { fullListing: true }),
+    });
+    this.addCommand({
       id: "sync-now-allowing-deletions",
       name: "Sync now, allowing deletions",
       callback: () => void this.sync(false, { allowDeletions: true }),
@@ -156,6 +162,53 @@ export default class GSyncPlugin extends Plugin {
       }
     });
     this.scheduleAutoSync();
+    // "Sync soon after edits": a sync starts a little after the last change in the vault.
+    for (const event of ["create", "modify", "delete", "rename"] as const) {
+      this.registerEvent(this.app.vault.on(event as "create", (file) => this.vaultChanged(file.path)));
+    }
+  }
+
+  private editTimer: number | null = null;
+  /** When the last sync ended: changes GSync itself made just before don't count as edits. */
+  private lastSyncEnded = 0;
+
+  private vaultChanged(path: string) {
+    const delay = this.settings.syncAfterEditsSeconds;
+    if (!(delay > 0) || !this.settings.refreshToken) return;
+    if (this.syncing || Date.now() - this.lastSyncEnded < 3000) return; // GSync's own writes
+    const configDir = this.app.vault.configDir;
+    if (path === configDir || path.startsWith(configDir + "/")) return;
+    if (this.editTimer !== null) window.clearTimeout(this.editTimer);
+    this.editTimer = window.setTimeout(() => {
+      this.editTimer = null;
+      void this.sync(true);
+    }, delay * 1000);
+  }
+
+  /** remote-cache.json in GSync's own folder: never synced (see ALWAYS_LOCAL_PLUGINS). */
+  private remoteCacheStore(): CacheStore {
+    const adapter = this.app.vault.adapter;
+    const path = `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/remote-cache.json`;
+    let all: Record<string, RemoteCache> | null = null;
+    const read = async (): Promise<Record<string, RemoteCache>> => {
+      if (all) return all;
+      try {
+        all = (await adapter.exists(path)) ? (JSON.parse(await adapter.read(path)) as Record<string, RemoteCache>) : {};
+      } catch {
+        all = {}; // unreadable: start from full listings
+      }
+      if (typeof all !== "object" || all === null || Array.isArray(all)) all = {};
+      return all;
+    };
+    return {
+      load: async (key) => (await read())[key] ?? null,
+      save: async (key, cache) => {
+        const current = await read();
+        if (cache) current[key] = cache;
+        else delete current[key];
+        await adapter.write(path, JSON.stringify(current));
+      },
+    };
   }
 
   async saveAll() {
@@ -324,6 +377,7 @@ export default class GSyncPlugin extends Plugin {
       },
     };
 
+    const remoteCache = s.readChangesOnly === false ? undefined : this.remoteCacheStore();
     const problems = this.validatePairs();
     const pairs = s.pairs.filter((p) => !problems.has(p.id));
     for (const [id, msg] of problems) {
@@ -356,7 +410,8 @@ export default class GSyncPlugin extends Plugin {
         const rootId = await this.drive.ensureFolderPath(job.scope.remotePath, { create: Object.keys(job.state()).length === 0 });
         const access = await this.drive.folderAccess(rootId);
         this.access.set(job.id, access);
-        add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit }, options));
+        add(await runSync(this.app, this.drive, s, job.state(), hooks, { ...job.scope, readOnly: !access.canEdit },
+          { ...options, remoteCache, cacheKey: job.id }));
         if (job.id === "main" && s.configSync.enabled) {
           if (!access.canEdit) {
             total.warnings.push("Settings sync skipped: the whole-vault Drive folder is view-only for you.");
@@ -494,6 +549,7 @@ export default class GSyncPlugin extends Plugin {
         await this.saveAll();
       }
       this.syncing = false;
+      this.lastSyncEnded = Date.now();
     }
   }
 }

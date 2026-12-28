@@ -3,6 +3,7 @@ import { requestUrl, RequestUrlResponse } from "obsidian";
 import { downloadChunks, uploadChunks, BinarySource, ByteProgress, UploadTarget } from "./drive-transfer";
 import { withTimes } from "./modified-time";
 import { DRIVE_FILE_FIELDS as FIELDS } from "./remote-metadata";
+import type { DriveChange } from "./remote-cache";
 
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
@@ -404,6 +405,53 @@ export class DriveClient {
 
   uploadChunks(size: number, chunks: BinarySource, target: UploadTarget, onProgress?: ByteProgress, chunkSize?: number): Promise<RemoteFile> {
     return uploadChunks((url, options) => this.req(url, options), size, chunks, target, onProgress, chunkSize);
+  }
+
+  /**
+   * Whether Drive's changes feed covers this folder: folders in My Drive owned by this account,
+   * and folders in a Shared Drive. Folders shared with you are listed in full every time.
+   */
+  async changesUsable(rootId: string): Promise<{ usable: boolean; driveId?: string }> {
+    const r = await this.req(`${API}/files/${encodeURIComponent(rootId)}?fields=driveId,ownedByMe`);
+    const f = r.json as { driveId?: string; ownedByMe?: boolean };
+    if (f.driveId) return { usable: true, driveId: f.driveId };
+    return { usable: f.ownedByMe === true };
+  }
+
+  /** The current position in Drive's changes feed. */
+  async startPageToken(driveId?: string): Promise<string> {
+    const params = new URLSearchParams({ supportsAllDrives: "true" });
+    if (driveId) params.set("driveId", driveId);
+    const r = await this.req(`${API}/changes/startPageToken?${params.toString()}`);
+    const token = (r.json as { startPageToken?: string }).startPageToken;
+    if (!token) throw new Error("Drive did not return a changes position; retry sync");
+    return token;
+  }
+
+  /** Every change since `token`, and the position to start from next time. */
+  async listChanges(token: string, driveId?: string): Promise<{ changes: DriveChange[]; newStartPageToken: string }> {
+    const changes: DriveChange[] = [];
+    let pageToken = token;
+    for (;;) {
+      const params = new URLSearchParams({
+        pageToken,
+        pageSize: "1000",
+        includeRemoved: "true",
+        supportsAllDrives: "true",
+        fields: `nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(${FIELDS},parents,trashed))`,
+      });
+      if (driveId) {
+        params.set("driveId", driveId);
+        params.set("includeItemsFromAllDrives", "true");
+      }
+      const r = await this.req(`${API}/changes?${params.toString()}`);
+      const body = r.json as { changes?: DriveChange[]; nextPageToken?: string; newStartPageToken?: string };
+      if (!Array.isArray(body?.changes)) throw new Error("Drive returned a changes page without changes; retry sync");
+      changes.push(...body.changes);
+      if (body.nextPageToken) { pageToken = body.nextPageToken; continue; }
+      if (!body.newStartPageToken) throw new Error("Drive's changes feed ended without a new position; retry sync");
+      return { changes, newStartPageToken: body.newStartPageToken };
+    }
   }
 
   /**

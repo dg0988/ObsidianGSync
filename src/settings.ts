@@ -37,6 +37,10 @@ export interface GSyncSettings {
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
+  /** Read only Drive's changes between full listings (issue #17). Missing in older settings = on. */
+  readChangesOnly?: boolean;
+  /** Start a sync this many seconds after the last edit; 0 = off. */
+  syncAfterEditsSeconds: number;
   /** Files synced at the same time on desktop and iPhone/iPad; 0 = Auto (Android: always 1). */
   filesAtOnce: number;
   /** How much GSync says when a sync finishes. */
@@ -66,6 +70,8 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
   filesAtOnce: 0,
+  readChangesOnly: true,
+  syncAfterEditsSeconds: 0,
   notices: "all",
   pairs: [],
   configSync: { ...DEFAULT_CONFIG_SYNC },
@@ -281,6 +287,31 @@ export class GSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveAll();
       })
     );
+
+    new Setting(containerEl)
+      .setName("Sync soon after edits")
+      .setDesc("While Obsidian is open, a sync starts this long after you stop editing, instead of waiting for the next auto-sync.")
+      .addDropdown((d) => {
+        for (const [secs, label] of [[0, "Off"], [10, "10 seconds"], [30, "30 seconds"], [60, "1 minute"], [300, "5 minutes"]] as const) d.addOption(String(secs), label);
+        d.setValue(String(s.syncAfterEditsSeconds ?? 0)).onChange(async (v) => {
+          s.syncAfterEditsSeconds = Math.max(0, parseInt(v, 10) || 0);
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Read only Drive changes")
+      .setDesc(
+        "Between full listings, a sync reads only what changed in Drive since the last one, which is much faster on big vaults. " +
+          "Every Drive folder is still listed once a day, after any problem, when a folder changes, and for folders shared with you. " +
+          "\"Sync now, listing every Drive folder\" in the command palette lists everything once."
+      )
+      .addToggle((t) =>
+        t.setValue(s.readChangesOnly !== false).onChange(async (v) => {
+          s.readChangesOnly = v;
+          await this.plugin.saveAll();
+        })
+      );
 
     new Setting(containerEl)
       .setName("Sync deletions")

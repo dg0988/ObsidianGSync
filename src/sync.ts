@@ -7,6 +7,7 @@ import { filesAtOnce, transferChunkBytes } from "./transfer-settings";
 import { assertLocalUnchanged, sameStat, Snapshot } from "./local-files";
 import { hashLocalFile, validSha256 } from "./checksum";
 import { sameRemoteVersion } from "./remote-metadata";
+import { CacheStore, listRemote } from "./remote-cache";
 import { clearlyEarlier, driveTimeToMs, earliest, msToDriveTime, remoteCreatedText, remoteCreatedTime, TIME_SLACK_MS, usableCreatedTime } from "./modified-time";
 
 /** What both sides looked like the last time this path was in sync. */
@@ -59,6 +60,8 @@ export interface SyncResult {
   readOnlyKept: string[];
   /** Deletions not made because of the deletion limit (see SyncOptions.allowDeletions). */
   heldDeletions?: number;
+  /** How Drive was read: every folder, or only the changes since the last sync. */
+  listing?: "full" | "changes";
 }
 
 /** One vault folder <-> one Drive folder. The main pair covers the whole vault (prefix ""). */
@@ -86,6 +89,12 @@ export interface SyncHooks {
 export interface SyncOptions {
   /** The user ran "Sync now, allowing deletions": the deletion limit doesn't apply this time. */
   allowDeletions?: boolean;
+  /** Where the Drive listing is kept between syncs, so only Drive's changes need reading. */
+  remoteCache?: CacheStore;
+  /** This folder's key in the cache ("main" or the folder pair's id). */
+  cacheKey?: string;
+  /** List every Drive folder this time, even when only changes could be read. */
+  fullListing?: boolean;
 }
 
 /** The deletion limit when the setting is missing (settings saved by older versions). */
@@ -203,13 +212,20 @@ export async function runSync(
   const rootId = await drive.ensureFolderPath(scope.remotePath, { create: !hasHistory });
   // Don't walk Drive folders this pair will never sync: excluded ones (node_modules/ ...) and
   // vault folders that belong to other pairs.
-  const listed: RemoteTree = await drive.listTree(rootId, {
+  // Between full listings, only Drive's changes since the last sync are read (issue #17).
+  const listing = await listRemote(drive, rootId, {
     skip: (rel) => {
       const path = toVault(rel);
       return isExcluded(path, rules, configDir) || !inScope(path);
     },
     progress: hooks.scanning,
+    store: options.remoteCache,
+    key: options.cacheKey ?? "main",
+    filterKey: JSON.stringify([prefix, [...scope.otherPrefixes].sort(), rules, configDir]),
+    fullListing: options.fullListing,
   });
+  const listed: RemoteTree = listing.tree;
+  res.listing = listing.incremental ? "changes" : "full";
   res.warnings.push(...listed.warnings);
   // Re-key the Drive listing by vault path, so the rest of the engine works in vault paths.
   const tree: RemoteTree = { files: new Map(), folders: new Map(), warnings: listed.warnings };
@@ -899,5 +915,12 @@ export async function runSync(
     );
   }
   res.heldDeletions = held;
+  // Save the new changes position only after a clean sync: after any error, the next sync reads
+  // the same changes again.
+  if (!res.errors.length) {
+    const folders = new Map<string, string>();
+    for (const [path, id] of tree.folders) if (path === prefix || underPrefix(path, prefix)) folders.set(path === prefix ? "" : toRemote(path), id);
+    await listing.commit(folders);
+  }
   return res;
 }
