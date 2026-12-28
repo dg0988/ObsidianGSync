@@ -6,7 +6,7 @@ import { normalizeTransferChunkSizeMiB } from "./transfer-settings";
 import { cleanPath, DEFAULT_SETTINGS, GSyncSettings, GSyncSettingTab } from "./settings";
 import { runSync, SyncResult, SyncScope, SyncState, syncWideWarnings, underPrefix } from "./sync";
 import { ConfigSyncResult, DEFAULT_CONFIG_SYNC, runConfigSync } from "./config-sync";
-import { reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
+import { compactNotice, isNoticeMode, reportSections, settingsNeedAttention, settingsSummary, SyncReport } from "./sync-report";
 import { GSYNC_API_VERSION, GSyncApi, GSyncFolder, TeamsExtension } from "./api";
 import { appendTeamsLink, isTeamsInstalled, TEAMS_NEEDED, TeamsOffer, teamsOffer } from "./teams-offer";
 
@@ -117,6 +117,7 @@ export default class GSyncPlugin extends Plugin {
     this.pairStates = data.pairStates ?? {};
     this.configState = data.configState ?? {};
     this.settings.transferChunkSizeMiB = normalizeTransferChunkSizeMiB(this.settings.transferChunkSizeMiB);
+    if (!isNoticeMode(this.settings.notices)) this.settings.notices = DEFAULT_SETTINGS.notices;
     this.state = data.state ?? {};
     this.interruptedLastTime = !!data.syncInProgress;
     this.pendingAuth = data.pendingAuth ?? null;
@@ -418,7 +419,24 @@ export default class GSyncPlugin extends Plugin {
       const summary = parts.length ? parts.join(" ") : "up to date";
       this.setStatus(`GSync: ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} ${allErrors.length ? "⚠" : "✓"}`);
 
-      if (!quiet || parts.length || allErrors.length) new Notice(`GSync: ${summary}`);
+      const mode = s.notices;
+      if (mode === "all") {
+        if (!quiet || parts.length || allErrors.length) new Notice(`GSync: ${summary}`);
+      } else {
+        const changed = !!(r.uploaded || r.downloaded || r.retimed || r.deletedLocal || r.deletedRemote);
+        const text = compactNotice({ summary, changed, skipped: r.skipped.length, settings: r.settings, readOnlyKept: r.readOnlyKept.length }, mode, quiet);
+        if (text) {
+          // One line; the lists are in the report.
+          const msg = createFragment();
+          msg.appendText(text + " ");
+          const link = msg.createEl("a", { text: "Show report", href: "#" });
+          link.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            this.showLastReport();
+          });
+          new Notice(msg, 6000);
+        }
+      }
       if (r.conflicts.length) {
         new Notice(`Both sides changed; Drive's version saved as a "(conflict …)" copy:\n${r.conflicts.slice(0, 5).join("\n")}`, 15000);
       }
@@ -427,7 +445,7 @@ export default class GSyncPlugin extends Plugin {
         new Notice(`${allErrors.length} file(s) failed to sync. First: ${allErrors[0]}`, 15000);
       }
       const c = r.settings;
-      if (c && (!quiet || c.items.some((i) => i.outcome !== "not synced"))) {
+      if (mode === "all" && c && (!quiet || c.items.some((i) => i.outcome !== "not synced"))) {
         // Says that settings sync has finished, what it did, and where to see the details.
         const msg = createFragment();
         msg.appendText(settingsSummary(c) + " ");
@@ -446,13 +464,13 @@ export default class GSyncPlugin extends Plugin {
         appendTeamsLink(msg, offer);
         new Notice(msg, 15000);
       }
-      if (r.readOnlyKept.length) {
+      if (mode === "all" && r.readOnlyKept.length) {
         new Notice(`${r.readOnlyKept.length} change(s) in view-only folders stayed on this device (edits are kept as "(local edit …)" copies):\n${r.readOnlyKept.slice(0, 5).join("\n")}`, 15000);
       }
       if (r.needsRestart) {
         new Notice("GSync: settings or plugins arrived from another device. Restart Obsidian to apply them.", 0);
       }
-      if (r.skipped.length) {
+      if (mode === "all" && r.skipped.length) {
         new Notice(`Skipped ${r.skipped.length} file(s) over ${s.maxFileSizeMB} MB:\n${r.skipped.slice(0, 5).join("\n")}`, 15000);
       }
       if (r.warnings.length) console.warn("[gsync] warnings", r.warnings);

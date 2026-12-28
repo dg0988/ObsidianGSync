@@ -5,6 +5,7 @@ import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHU
 import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 import { isSharedDrivePath } from "./drive";
 import { appendTeamsLink, TEAMS_NEEDED } from "./teams-offer";
+import { isNoticeMode, NOTICE_MODE_LABELS, NoticeMode } from "./sync-report";
 
 /** An extra vault folder synced with its own Drive folder. */
 export interface FolderPair {
@@ -31,6 +32,8 @@ export interface GSyncSettings {
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
+  /** How much GSync says when a sync finishes. */
+  notices: NoticeMode;
   /** Extra vault folders, each synced with its own Drive folder. */
   pairs: FolderPair[];
   configSync: ConfigSyncSettings;
@@ -54,6 +57,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
+  notices: "all",
   pairs: [],
   configSync: { ...DEFAULT_CONFIG_SYNC },
 };
@@ -262,8 +266,19 @@ export class GSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Sync notices")
+      .setDesc("Which notices appear when a sync finishes. Errors, conflicts and restart requests always appear. Skipped and failed files are always listed in the last sync report.")
+      .addDropdown((d) => {
+        for (const [mode, label] of Object.entries(NOTICE_MODE_LABELS)) d.addOption(mode, label);
+        d.setValue(s.notices).onChange(async (v) => {
+          if (isNoticeMode(v)) s.notices = v;
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
       .setName("Max file size (MB)")
-      .setDesc("Larger files are skipped (listed in the sync notice). Keeps phones from running out of memory. 0 = no limit.")
+      .setDesc("Larger files are skipped (listed in the sync report). Keeps phones from running out of memory. 0 = no limit.")
       .addText((t) =>
         t.setValue(String(s.maxFileSizeMB)).onChange(async (v) => {
           s.maxFileSizeMB = Math.max(0, parseInt(v, 10) || 0);

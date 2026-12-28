@@ -30,6 +30,56 @@ export function settingsNeedAttention(c: ConfigSyncResult): boolean {
   return c.skipped.length > 0 || c.items.some((i) => i.outcome === "failed");
 }
 
+/**
+ * How much GSync says when a sync finishes (GitHub issues #16 and #18). Errors, conflicts and
+ * "restart Obsidian" always get their own notice; the full lists stay in the sync report.
+ * - all: every notice, with file lists (as before).
+ * - compact: one line with counts, shown when something changed or the sync was started by hand.
+ * - errors: nothing routine on auto-sync; one line with counts on a sync started by hand.
+ */
+export type NoticeMode = "all" | "compact" | "errors";
+export const NOTICE_MODE_LABELS: Record<NoticeMode, string> = {
+  all: "All notices, with file lists",
+  compact: "One short line per sync",
+  errors: "Only errors and conflicts",
+};
+export const isNoticeMode = (v: unknown): v is NoticeMode => typeof v === "string" && v in NOTICE_MODE_LABELS;
+
+export interface SyncOutcome {
+  /** "↑2 ↓1 …" or "up to date". */
+  summary: string;
+  /** Whether notes were uploaded, downloaded, retimed or deleted. */
+  changed: boolean;
+  /** Notes over the size limit. */
+  skipped: number;
+  settings: ConfigSyncResult | null;
+  /** Edits in view-only folders kept as "(local edit …)" copies. */
+  readOnlyKept: number;
+}
+
+/**
+ * The single end-of-sync line for the compact and errors-only modes, or null when there is
+ * nothing routine worth showing. `quiet` is true for auto-sync and sync on startup.
+ */
+export function compactNotice(o: SyncOutcome, mode: Exclude<NoticeMode, "all">, quiet: boolean): string | null {
+  const c = o.settings;
+  const settingsChanged = !!c && (c.downloaded + c.uploaded + c.deleted) > 0;
+  const worthIt = !quiet || (mode === "compact" && (o.changed || settingsChanged || o.readOnlyKept > 0));
+  if (!worthIt) return null;
+  const parts = [o.summary];
+  if (c && settingsChanged) {
+    const counts: string[] = [];
+    if (c.downloaded) counts.push(`↓${c.downloaded}`);
+    if (c.uploaded) counts.push(`↑${c.uploaded}`);
+    if (c.deleted) counts.push(`🗑${c.deleted}`);
+    parts.push(`settings ${counts.join(" ")}`);
+  }
+  const skipped = o.skipped + (c?.skipped.length ?? 0);
+  if (skipped) parts.push(`${skipped} skipped`);
+  if (o.readOnlyKept) parts.push(`${o.readOnlyKept} kept on this device`);
+  return `GSync: ${parts.join(" · ")}`;
+}
+
 export interface ReportSection {
   title: string;
   lines: string[];
