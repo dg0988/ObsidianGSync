@@ -148,7 +148,7 @@ export function underPrefix(path: string, prefix: string): boolean {
 
 export const CREATED_TIMES_STOPPED_WARNING =
   "Created times are no longer sent on their own from this device, because Drive once moved a file's modified time when only its created time was set. " +
-  "Uploads still send them. To send them on their own again, close Obsidian, then set createdTimesStopped under \"settings\" to false in this plugin's data.json.";
+  "Uploads still send them. To send them on their own again, press \"Send again\" next to \"Created times\" in GSync's settings.";
 
 /** Warnings for a whole sync (all folder pairs together), shown once. */
 export function syncWideWarnings(settings: GSyncSettings): string[] {
@@ -506,13 +506,13 @@ export async function runSync(
     assertSameRemoteContents(updated, r);
     if (updated.modifiedTime !== r.modifiedTime) {
       // Other devices would take the time of this change as the file's modified time.
-      // Stop for good on this device, so no more files are hit.
+      // Stop on this device until the user undoes it in the settings tab, so no more files are hit.
       settings.createdTimesStopped = true;
       // This device keeps its own modified time: record Drive's new times as already seen.
       s.remoteRev = rev(updated);
       s.remoteTime = updated.modifiedTime;
       s.remoteCtime = remoteCreatedText(updated);
-      throw new Error("Drive did not keep the modified time while setting the created time; created times are no longer sent from this device");
+      throw new Error("Drive did not keep the modified time while setting the created time; created times are no longer sent on their own from this device (see \"Created times\" in GSync's settings)");
     }
     if (remoteCreatedText(updated) !== createdTime) {
       s.ctimeNotKept = createdTime;
