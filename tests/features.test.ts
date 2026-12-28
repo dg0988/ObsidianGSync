@@ -482,3 +482,26 @@ test('excluded folders are skipped in the Drive listing, using vault paths for f
   assert.equal(v.text('Work/Templates/t.md'), undefined);
   assert.deepEqual(d.calls.trashed, [], 'excluded Drive files are left alone');
 });
+
+test('issue 20: "Only sync these plugins" limits installed plugin folders and leaves the rest alone', async () => {
+  const cfg = { ...DEFAULT_CONFIG_SYNC, enabled: true, onlyPlugins: 'dataview\ntemplater-obsidian\n', excludedPlugins: 'templater-obsidian' };
+  assert.equal(configCategory('plugins/dataview/main.js', cfg), 'plugins');
+  assert.equal(configCategory('plugins/calendar/main.js', cfg), null, 'not listed');
+  assert.equal(configCategory('plugins/templater-obsidian/main.js', cfg), null, 'kept separate wins');
+  assert.equal(configCategory('community-plugins.json', cfg), 'pluginList', 'the enabled list is not limited');
+  assert.equal(configCategory('app.json', cfg), 'core');
+  assert.equal(configCategory('plugins/dataview/main.js', { ...cfg, plugins: false }), null, 'the toggle still turns plugin folders off');
+  assert.equal(configCategory('plugins/calendar/main.js', { ...cfg, onlyPlugins: '' }), 'plugins', 'empty list syncs every plugin');
+  assert.deepEqual(notSyncedReason('plugins/calendar/main.js', cfg), { key: 'plugins/calendar', reason: 'not listed in "Only sync these plugins"' });
+  assert.equal(notSyncedReason('plugins/dataview/main.js', cfg), null);
+  assert.match(notSyncedReason('plugins/calendar/main.js', { ...cfg, plugins: false })!.reason, /turned off/);
+
+  const v = fakeVault({ '.obsidian/plugins/calendar/main.js': 'local cal', '.obsidian/plugins/dataview/main.js': 'old dv' });
+  const d = fakeDrive({ 'Notes/.obsidian/plugins/calendar/main.js': 'drive cal', 'Notes/.obsidian/plugins/dataview/main.js': 'new dv', 'Notes/.obsidian/plugins/excalidraw/main.js': 'ex' });
+  const r = await runConfigSync(v.app as any, d.drive as any, cfg, 'Notes', {}, { propagateDeletes: true, maxBytes: 0 });
+  assert.deepEqual(r.errors, []);
+  assert.equal(v.text('.obsidian/plugins/dataview/main.js'), 'new dv');
+  assert.equal(v.text('.obsidian/plugins/calendar/main.js'), 'local cal', 'unlisted plugin untouched here');
+  assert.equal(v.text('.obsidian/plugins/excalidraw/main.js'), undefined, 'unlisted plugin not downloaded');
+  assert.equal(r.deleted, 0);
+});
