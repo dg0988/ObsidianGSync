@@ -60,6 +60,7 @@ class MemoryAdapter {
  async appendBinary(p:string,b:ArrayBuffer){this.maxAppend=Math.max(this.maxAppend,b.byteLength);const old=this.files.get(p)!;this.files.set(p,Buffer.concat([old,new Uint8Array(b)]));}
  async write(p:string,s:string){await this.writeBinary(p,new TextEncoder().encode(s).buffer);}
  async read(p:string){return new TextDecoder().decode(this.files.get(p));}
+ async readBinary(p:string){return Uint8Array.from(this.files.get(p)!).buffer;}
  async rename(a:string,b:string){if(b===this.failRenameTo)throw new Error('rename failure');assert.ok(!this.files.has(b));this.files.set(b,this.files.get(a)!);this.files.delete(a);this.times.set(b,++this.clock);}
  async copy(a:string,b:string){await this.writeBinary(b,Uint8Array.from(this.files.get(a)!).buffer);}
  async remove(p:string){this.files.delete(p);}
@@ -566,4 +567,36 @@ test('a stat that briefly lags behind an append is not a mismatch',async()=>{
  resetAppendCheck();const adapter=new LaggingAdapter();const files=new AndroidFiles(adapter as any,'.obsidian');
  const staged=await files.stage(sourceOf(bytes));
  assert.ok(Buffer.from(adapter.files.get(staged.path)!).equals(Buffer.from(bytes)));await staged.dispose();
+});
+
+test('issue 14: a name with a zero width joiner is installed through the vault, not adapter.copy',async()=>{
+ const adapter=new MemoryAdapter();const name='\u26D3\uFE0F\u200D\u{1F4A5} Test.md';const written:{path:string,bytes:Buffer}[]=[];
+ const files=new AndroidFiles(adapter as any,'.obsidian',async(p,data)=>{written.push({path:p,bytes:Buffer.from(data)});await adapter.writeBinary(p,data);});
+ const copy=adapter.copy.bind(adapter);adapter.copy=async(a,b)=>{assert.ok(!b.includes('\u200D'),'copy must not install the joined name');await copy(a,b);};
+ const staged=await files.stage(sourceOf(new Uint8Array([1,2,3])));await staged.install(name,null);await staged.dispose();
+ assert.deepEqual(written.map(w=>w.path),[name]);assert.ok(written[0].bytes.equals(Buffer.from([1,2,3])));
+ assert.ok(Buffer.from(adapter.files.get(name)!).equals(Buffer.from([1,2,3])));
+ assert.equal([...adapter.files.keys()].some(p=>p.includes('/transfers/')),false,'staging cleaned up');
+ // Replacing an existing file keeps the check that it did not change meanwhile.
+ const before=await adapter.stat(name);await adapter.writeBinary(name,new Uint8Array([9]).buffer);
+ const staged2=await files.stage(sourceOf(new Uint8Array([4])));await assert.rejects(()=>staged2.install(name,before));await staged2.dispose();
+ assert.equal(written.length,1);
+});
+test('issue 14: plain names and large files keep the journaled copy install',async()=>{
+ const adapter=new MemoryAdapter();let vaultWrites=0;const copies:string[]=[];
+ const files=new AndroidFiles(adapter as any,'.obsidian',async()=>{vaultWrites++;});
+ const copy=adapter.copy.bind(adapter);adapter.copy=async(a,b)=>{copies.push(b);await copy(a,b);};
+ const staged=await files.stage(sourceOf(new Uint8Array([1])));await staged.install('plain.md',null);await staged.dispose();
+ const big=new Uint8Array(5*1024*1024);const staged2=await files.stage(sourceOf(big));await staged2.install('a\u200Db.bin',null);await staged2.dispose();
+ assert.equal(vaultWrites,0);assert.deepEqual(copies,['plain.md','a\u200Db.bin']);
+});
+test('issue 14: sync downloads a composite emoji name with the joiner intact',async()=>{
+ const f=await syncFixture();const name='\u26D3\uFE0F\u200D\u{1F4A5} Test.md';const created:string[]=[];
+ const r={...remote,name,size:String(bytes.length)};
+ f.drive.listTree=async()=>({files:new Map([[name,r]]),folders:new Map([['','root']]),warnings:[]}) as any;
+ (f.vault as any).createBinary=async(p:string,data:ArrayBuffer)=>{created.push(p);await f.adapter.writeBinary(p,data);};
+ (f.vault as any).getAbstractFileByPath=()=>null;
+ const state:any={};
+ try{const result=await runSync({vault:f.vault} as any,f.drive as any,settings,state,hooks);assert.deepEqual(result.errors,[]);
+  assert.deepEqual(created,[name]);assert.ok(Buffer.from(f.adapter.files.get(name)!).equals(Buffer.from(bytes)));assert.ok(state[name]);}finally{f.restore();}
 });

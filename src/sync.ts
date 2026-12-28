@@ -173,7 +173,16 @@ export async function runSync(
   const maxBytes = Math.max(0, settings.maxFileSizeMB) * 1024 * 1024;
   const rules = parseExcludes(settings.excludes);
   const configDir = vault.configDir;
-  const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir) : null;
+  // Names with invisible format characters are written through the vault (GitHub issue #14).
+  const vaultWrite = async (path: string, data: ArrayBuffer) => {
+    const existing = vault.getAbstractFileByPath(path);
+    if (existing instanceof TFile) await vault.modifyBinary(existing, data);
+    else {
+      await ensureLocalParent(path);
+      await vault.createBinary(path, data);
+    }
+  };
+  const android = Platform.isAndroidApp ? new AndroidFiles(vault.adapter, configDir, vaultWrite) : null;
   if (android) res.warnings.push(...await android.recover());
 
   const rootId = await drive.ensureFolderPath(scope.remotePath);
