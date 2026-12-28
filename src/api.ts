@@ -35,7 +35,7 @@ export interface TeamsExtension {
 
 export interface GSyncApi {
   version: number;
-  /** Authorized Google Drive API request, using GSync's sign-in. */
+  /** Authorized Google Drive API request, using GSync's sign-in. Only Google Drive API addresses (https://www.googleapis.com/drive/v3/, or /upload/ for uploads); no Authorization, Host or Cookie headers. */
   request(url: string, opts?: DriveRequestOptions): Promise<RequestUrlResponse>;
   /** Resolve (and create if missing) a Drive folder path to its id. */
   ensureFolderPath(path: string): Promise<string>;
