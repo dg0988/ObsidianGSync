@@ -96,6 +96,33 @@ export function withAllDrives(url: string): string {
   return url + (url.includes("?") ? "&" : "?") + "supportsAllDrives=true";
 }
 
+/** The only addresses GSync sends its Google sign-in to. */
+const DRIVE_ORIGIN = "https://www.googleapis.com";
+const DRIVE_PATHS = ["/drive/v3/", "/upload/"];
+
+/**
+ * Throws unless `url` is a Google Drive API address. Every request GSync signs passes through
+ * this, add-on requests included, so the sign-in can't be sent anywhere else.
+ */
+export function assertDriveUrl(url: string): void {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error("GSync only sends its Google sign-in to the Google Drive API, and this is not a web address.");
+  }
+  // Resumable upload sessions continue at the address Drive returns, under /upload/ on a
+  // googleapis.com host.
+  const uploadSession = u.protocol === "https:" && u.hostname.endsWith(".googleapis.com") && u.pathname.startsWith("/upload/");
+  const driveApi = u.origin === DRIVE_ORIGIN && DRIVE_PATHS.some((p) => u.pathname.startsWith(p));
+  if (u.username || u.password || u.port || !(driveApi || uploadSession)) {
+    throw new Error(`GSync only sends its Google sign-in to the Google Drive API, not to ${u.origin}${u.pathname}.`);
+  }
+}
+
+/** Headers an add-on may not set: GSync sets the sign-in itself. */
+const MANAGED_HEADERS = new Set(["authorization", "host", "cookie", "proxy-authorization"]);
+
 export interface FolderAccess {
   canEdit: boolean;
   inSharedDrive: boolean;
@@ -119,7 +146,13 @@ export class DriveClient {
     url: string,
     opts: { method?: string; body?: string | ArrayBuffer; contentType?: string; headers?: Record<string, string>; retry?: boolean } = {}
   ): Promise<RequestUrlResponse> {
+    assertDriveUrl(url);
     url = withAllDrives(url);
+    // A POST that failed with a server error may still have created the file or folder:
+    // repeating it could make a duplicate. Only "too many requests", which Drive refuses
+    // before doing anything, is retried.
+    const method = (opts.method ?? "GET").toUpperCase();
+    const retryServerErrors = method !== "POST";
     for (let attempt = 0; ; attempt++) {
       const token = await this.getToken();
       const r = await requestUrl({
@@ -130,7 +163,7 @@ export class DriveClient {
         headers: { ...opts.headers, Authorization: `Bearer ${token}` },
         throw: false,
       });
-      if ((r.status === 429 || r.status >= 500) && opts.retry !== false && attempt < 4) {
+      if ((r.status === 429 || (r.status >= 500 && retryServerErrors)) && opts.retry !== false && attempt < 4) {
         await sleep(1000 * 2 ** attempt);
         continue;
       }
@@ -238,11 +271,18 @@ export class DriveClient {
     this.driveOf.set(folderId, driveId);
   }
 
-  /** Authorized Google Drive API request, with GSync's retries. For add-ons. */
-  request(
+  /**
+   * Authorized Google Drive API request, with GSync's retries. For add-ons: only Google Drive API
+   * addresses, and no headers that would replace GSync's sign-in.
+   */
+  async request(
     url: string,
     opts: { method?: string; body?: string | ArrayBuffer; contentType?: string; headers?: Record<string, string>; retry?: boolean } = {}
   ): Promise<RequestUrlResponse> {
+    assertDriveUrl(url);
+    for (const name of Object.keys(opts.headers ?? {})) {
+      if (MANAGED_HEADERS.has(name.toLowerCase())) throw new Error(`GSync add-on requests can't set the ${name} header.`);
+    }
     return this.req(url, opts);
   }
 
