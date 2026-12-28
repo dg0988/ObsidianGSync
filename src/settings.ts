@@ -34,6 +34,8 @@ export interface GSyncSettings {
    * 0 = no limit.
    */
   maxDeletesPerSync: number;
+  /** Minutes a file must stay deleted in Drive before the local copy is deleted; 0 = right away. */
+  driveDeleteWaitMinutes: number;
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
@@ -66,6 +68,7 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   syncOnStartup: true,
   propagateDeletes: true,
   maxDeletesPerSync: 50,
+  driveDeleteWaitMinutes: 5,
   excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
@@ -287,6 +290,17 @@ export class GSyncSettingTab extends PluginSettingTab {
         await this.plugin.saveAll();
       })
     );
+
+    new Setting(containerEl)
+      .setName("Wait before deleting here")
+      .setDesc("A file deleted in Drive is deleted on this device only once it has stayed deleted this long, because Drive can hide files for a while, for example while a folder is restored from its trash. It's removed at the first sync after the wait.")
+      .addDropdown((d) => {
+        for (const [mins, label] of [[0, "Don't wait"], [5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"]] as const) d.addOption(String(mins), label);
+        d.setValue(String(s.driveDeleteWaitMinutes ?? 5)).onChange(async (v) => {
+          s.driveDeleteWaitMinutes = Math.max(0, parseInt(v, 10) || 0);
+          await this.plugin.saveAll();
+        });
+      });
 
     new Setting(containerEl)
       .setName("Sync soon after edits")

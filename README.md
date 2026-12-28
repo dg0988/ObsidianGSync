@@ -30,7 +30,7 @@ Works on **Windows, macOS, Linux, Android, iPhone and iPad**, including phones a
 
 - **Deletion limit.** A sync that would delete more files than the limit (50 by default), or delete everything on one side, deletes nothing, syncs the rest and tells you why. Run **Sync now, allowing deletions** to go ahead once.
 - **Missing Drive folder stops the sync.** If a folder that has synced before is moved, renamed or deleted in Drive, GSync stops and changes nothing, instead of making a new empty folder.
-- **Checks before every deletion.** Before deleting a note on your device, GSync asks Drive about that exact file and keeps it if Drive still has it. Before trashing a file in Drive, it checks that Drive's copy hasn't changed.
+- **Checks before every deletion.** Before deleting a note on your device, GSync asks Drive about that exact file, keeps it if Drive still has it, and waits until it has stayed deleted in Drive for 5 minutes. Before trashing a file in Drive, it checks that Drive's copy hasn't changed.
 - **Faster syncs.** Several files sync at once (4 on desktop, 2 on iPhone and iPad), and between daily full scans GSync reads only what changed in Drive.
 - **Sync soon after edits.** Optionally, a sync starts shortly after you stop editing.
 - **Safer sign-in.** GSync now sends its Google sign-in only to the Google Drive API, including requests from add-ons.
@@ -167,6 +167,7 @@ Then start a sync from **Settings → GSync → Sync now**, the ribbon icon (**S
 | Sync soon after edits | Off | Start a sync 10 seconds to 5 minutes after you stop editing. |
 | Sync deletions | On | Off = files deleted on one side come back on the next sync. |
 | Deletion limit | `50` | A sync that would delete more files than this, or delete everything on one side, deletes nothing and tells you. `0` = no limit. |
+| Wait before deleting here | 5 minutes | A file deleted in Drive is removed from this device only once it has stayed deleted this long. |
 | Read only Drive changes | On | Between daily full scans, read only what changed in Drive. Turn off to list every folder on every sync. |
 | Files at once | Auto | Files synced at the same time: Auto is 4 on desktop and 2 on iPhone and iPad. Android always syncs one at a time. |
 | Max file size (MB) | `25` | Larger files are skipped and listed in the sync report. `0` = no limit. Around 10 suits phones. |
@@ -256,7 +257,7 @@ GSync is built so that a problem looks like a stopped sync, never like deleted n
 
 - **Deletion limit.** Deletions are counted before any is made. Too many at once (50 by default), or emptying one side, holds them all back, syncs everything else, and tells you. **Sync now, allowing deletions** goes ahead once.
 - **A missing Drive folder stops the sync.** A folder that has synced before is never created again, so a moved or deleted folder can't make every note look deleted.
-- **A file is asked about before it's deleted here.** If Drive's folder listing doesn't show a note any more, GSync asks Drive about that file directly. It deletes the note only if Drive says the file is in the trash, deleted, or renamed. If the file was moved out of the synced folder, the note is kept and uploaded again.
+- **A file is asked about before it's deleted here.** If Drive's folder listing doesn't show a note any more, GSync asks Drive about that file directly. A renamed file is moved here right away. A file in Drive's trash or deleted is removed here only once it has stayed that way for 5 minutes (**Wait before deleting here**), because Drive can hide files for a while, for example while a folder is restored from its trash. If Drive still has the file, the note is kept; if it was moved out of the synced folder, the note is uploaded again.
 - **Drive's copy is checked before it's trashed.** If another device changed the file since the listing, it's downloaded instead.
 - **Incomplete listings stop the sync**, and two Drive folders with the same name are both read, so files in either don't look deleted.
 - **Changes are saved as they're made**, so an interrupted sync resumes where it stopped.

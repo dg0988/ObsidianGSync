@@ -96,7 +96,7 @@ export function applyChanges(cache: RemoteCache, changes: DriveChange[], skip: (
       return "a synced Drive folder was renamed, moved or deleted";
     }
     if (gone) { forget(id); continue; }
-    const file = f as ChangedFile;
+    const file: ChangedFile = f;
     if (file.mimeType === FOLDER_MIME) {
       if (parent !== undefined) return "a folder was added to the synced Drive folder";
       continue; // a folder elsewhere in Drive

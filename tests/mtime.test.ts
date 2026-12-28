@@ -418,6 +418,11 @@ test('a file deleted in Drive is deleted here even when the cached stat still sh
   await sync(v, d, state);
   v.staleStat.set('a.md', { mtime: JAN_2020, size: 1 });
   d.files.delete('Notes/a.md');
+  const first = await sync(v, d, state);
+  assert.deepEqual(first.errors, []);
+  assert.equal(first.uploaded, 0, 'not taken for a local edit and uploaded while waiting');
+  assert.equal(v.data.has('a.md'), true, 'kept for the wait before deleting');
+  state['a.md'].missingSince = Date.now() - 6 * 60 * 1000;
   const r = await sync(v, d, state);
   assert.deepEqual(r.errors, []);
   assert.equal(v.data.has('a.md'), false);

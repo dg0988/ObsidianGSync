@@ -39,6 +39,12 @@ export interface SyncRecord {
    * times); it is not tried again.
    */
   ctimeNotSet?: string;
+  /**
+   * When a sync first found this file gone from Drive. The local copy is deleted only once it has
+   * stayed gone for the wait (DEFAULT_DELETE_WAIT_MINUTES), because Drive can hide files for a
+   * while, for example while a folder is restored from the trash.
+   */
+  missingSince?: number;
 }
 export type SyncState = Record<string, SyncRecord>;
 
@@ -96,6 +102,9 @@ export interface SyncOptions {
   /** List every Drive folder this time, even when only changes could be read. */
   fullListing?: boolean;
 }
+
+/** How long a file must stay gone from Drive before the local copy is deleted, by default. */
+export const DEFAULT_DELETE_WAIT_MINUTES = 5;
 
 /** The deletion limit when the setting is missing (settings saved by older versions). */
 export const DEFAULT_DELETION_LIMIT = 50;
@@ -629,6 +638,7 @@ export async function runSync(
 
   const syncReadOnly = async (path: string, l: TFile | undefined, r: RemoteFile | undefined, s: SyncRecord | undefined) => {
     if (l && r) {
+      if (s) delete s.missingSince; // back in Drive
       const lChanged = !s || await localChangedSince(l, s);
       const rChanged = !s || rev(r) !== s.remoteRev || r.id !== s.remoteId;
       if (!lChanged && !rChanged) {
@@ -647,7 +657,8 @@ export async function runSync(
         if (holdDeletions) { held++; return; }
         const gone = await driveCopyGone(s);
         if (gone === "missed") { res.errors.push(`${path}: ${MISSED}`); return; }
-        if (gone === "gone") {
+        if (gone === "gone" && waitBeforeDelete(s)) { waiting++; return; }
+        if (gone === "gone" || gone === "renamed") {
           await app.fileManager.trashFile(l); // removed in Drive -> remove here
           delete state[path];
           res.deletedLocal++;
@@ -742,14 +753,30 @@ export async function runSync(
    * "missed": Drive still has it in the synced folder, so the listing missed it;
    * "moved out": Drive still has it, outside the synced folder.
    */
-  const driveCopyGone = async (s: SyncRecord): Promise<"gone" | "missed" | "moved out"> => {
-    if (listedIds.has(s.remoteId)) return "gone";
+  const driveCopyGone = async (s: SyncRecord): Promise<"gone" | "renamed" | "missed" | "moved out"> => {
+    if (listedIds.has(s.remoteId)) return "renamed";
     const status = await drive.fileStatus(s.remoteId);
     if (!status.exists || status.trashed) return "gone";
     if (status.parents.some((p) => treeFolderIds.has(p))) return "missed";
     return "moved out";
   };
   const MISSED = "Drive still has this file, but its folder listing left it out. Nothing was deleted; the next sync tries again.";
+  const rawWait = Number(settings.driveDeleteWaitMinutes ?? DEFAULT_DELETE_WAIT_MINUTES);
+  const deleteWaitMs = (Number.isFinite(rawWait) ? Math.max(0, rawWait) : DEFAULT_DELETE_WAIT_MINUTES) * 60 * 1000;
+  /**
+   * A file trashed or deleted in Drive: true while the local copy should wait. The first sync
+   * that finds it gone notes the time; a sync at least the wait later deletes it.
+   */
+  const waitBeforeDelete = (s: SyncRecord): boolean => {
+    if (deleteWaitMs <= 0) return false;
+    const now = Date.now();
+    if (s.missingSince === undefined || s.missingSince > now) {
+      s.missingSince = now;
+      return true;
+    }
+    return now - s.missingSince < deleteWaitMs;
+  };
+  let waiting = 0;
 
   // ---- main pass ----------------------------------------------------------
   const paths = Array.from(new Set([...local.keys(), ...[...remote.keys()].filter(inScope), ...Object.keys(state).filter(inScope)])).sort();
@@ -809,6 +836,7 @@ export async function runSync(
           await resolveBothChanged(path, l, r); // first time we've seen both: compare contents
           return;
         }
+        delete s.missingSince; // back in Drive
         const lChanged = await localChangedSince(l, s);
         const rChanged = rev(r) !== s.remoteRev || r.id !== s.remoteId;
         if (lChanged && rChanged) await resolveBothChanged(path, l, r);
@@ -827,12 +855,13 @@ export async function runSync(
           res.retimed++;
         }
       } else if (l && !r) {
-        let gone: "gone" | "missed" | "moved out" | null = null;
+        let gone: "gone" | "renamed" | "missed" | "moved out" | null = null;
         if (s && settings.propagateDeletes && !(await localChangedSince(l, s))) {
           if (holdDeletions) { held++; return; }
           gone = await driveCopyGone(s);
+          if (gone === "gone" && waitBeforeDelete(s)) { waiting++; return; }
         }
-        if (gone === "gone") {
+        if (gone === "gone" || gone === "renamed") {
           await app.fileManager.trashFile(l); // deleted in Drive -> delete here
           delete state[path];
           res.deletedLocal++;
@@ -903,7 +932,8 @@ export async function runSync(
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, paths.length) }, worker));
-  await saving;
+  const lastSave = (): Promise<void> | null => saving; // set inside checkpoint()
+  await lastSave();
   hooks.progress(paths.length, paths.length, work());
   if (held) {
     const why = emptyLocal ? "this device has no files in this folder"
@@ -915,6 +945,9 @@ export async function runSync(
     );
   }
   res.heldDeletions = held;
+  if (waiting) {
+    res.warnings.push(`${waiting} file(s) were deleted in Drive. They're removed from this device once they've stayed deleted for ${Math.round(deleteWaitMs / 60000)} minute(s).`);
+  }
   // Save the new changes position only after a clean sync: after any error, the next sync reads
   // the same changes again.
   if (!res.errors.length) {

@@ -8,7 +8,8 @@ GSync 1.2 is about keeping your notes safe when something goes wrong, and about 
 
 - **Deletion limit.** A sync that would delete more files than the limit (new setting **Deletion limit**, 50 by default, 0 = no limit), or delete everything on one side, now deletes nothing, syncs everything else and says why. This protects against a vault that didn't load or a Drive folder that was emptied or swapped. New command **Sync now, allowing deletions** goes ahead once.
 - **A missing Drive folder stops the sync.** If a folder that has synced before is moved, renamed or deleted in Drive, GSync stops and changes nothing. Before, it made a new empty folder with the same path, and the next step could move every synced note on the device to the trash.
-- **Checks before deleting a note on this device.** When Drive's folder listing no longer shows a note, GSync asks Drive about that file directly. The note is deleted only if Drive says the file is in the trash, deleted, or renamed. If Drive still has it in the synced folder, nothing is deleted and the sync report says so. If it was moved out of the synced folder, the note is kept and uploaded again.
+- **Checks before deleting a note on this device.** When Drive's folder listing no longer shows a note, GSync asks Drive about that file directly. If Drive still has it in the synced folder, nothing is deleted and the sync report says so. If it was moved out of the synced folder, the note is kept and uploaded again. A renamed file is moved right away.
+- **Wait before deleting here** (new setting, 5 minutes). A file trashed or deleted in Drive is removed from the device only once it has stayed that way for the wait, because Drive can hide files for a while, for example while a folder is restored from its trash. It goes at the first sync after the wait.
 - **Checks before trashing a file in Drive.** The file must really be gone from the device (not just missing from Obsidian's file list yet), and Drive's copy must not have changed since the listing. A changed copy is downloaded instead.
 - **Two Drive folders with the same name** in one place are both read, so files in either don't look deleted, and the oldest one is always chosen when resolving a folder path. Duplicate files keep using the copy synced last time.
 - **Incomplete Drive listings stop the sync** instead of looking like deletions.
@@ -27,4 +28,4 @@ GSync 1.2 is about keeping your notes safe when something goes wrong, and about 
 
 ### Before you update
 
-Nothing to change. Existing settings get the new defaults: a deletion limit of 50, Files at once on Auto, Read only Drive changes on, and Sync soon after edits off.
+Nothing to change. Existing settings get the new defaults: a deletion limit of 50, a 5-minute wait before deleting files that were deleted in Drive, Files at once on Auto, Read only Drive changes on, and Sync soon after edits off.

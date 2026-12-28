@@ -253,12 +253,45 @@ test('a note renamed in Drive is moved here: the old name goes, the new one arri
   assert.equal(r.deletedLocal, 1);
 });
 
-test('a note trashed or deleted in Drive is still deleted here', async () => {
+test('a note trashed or deleted in Drive is deleted here once it has stayed gone for 5 minutes', async () => {
   const { v, d, state, s } = await synced();
   d.files.delete('Notes/a.md');
+  const first = await runSync(v.app as any, d.drive as any, s, state, hooks, scope);
+  assert.deepEqual(first.errors, []);
+  assert.deepEqual(v.trashed, [], 'the first sync that finds it gone only notes the time');
+  assert.match(first.warnings.join('\n'), /once they've stayed deleted for 5 minute/);
+  const soon = await runSync(v.app as any, d.drive as any, s, state, hooks, scope);
+  assert.deepEqual(v.trashed, [], 'still within the wait');
+  assert.equal(soon.deletedLocal, 0);
+  state['a.md'].missingSince = Date.now() - 5 * 60 * 1000 - 1;
   const r = await runSync(v.app as any, d.drive as any, s, state, hooks, scope);
   assert.deepEqual(r.errors, []);
   assert.deepEqual(v.trashed, ['a.md']);
+});
+
+test('a note that comes back in Drive during the wait is kept, and its wait starts over next time', async () => {
+  const { v, d, state, s } = await synced();
+  const saved = d.files.get('Notes/a.md')!;
+  d.files.delete('Notes/a.md');
+  await runSync(v.app as any, d.drive as any, s, state, hooks, scope);
+  assert.ok(state['a.md'].missingSince);
+  d.files.set('Notes/a.md', saved); // e.g. its folder was restored from Drive's trash
+  await runSync(v.app as any, d.drive as any, s, state, hooks, scope);
+  assert.equal(state['a.md'].missingSince, undefined);
+  assert.equal(v.text('a.md'), 'A');
+});
+
+test('"Wait before deleting here" set to Don\'t wait deletes on the first sync, and renames never wait', async () => {
+  const now = await synced({ driveDeleteWaitMinutes: 0 });
+  now.d.files.delete('Notes/a.md');
+  await runSync(now.v.app as any, now.d.drive as any, now.s, now.state, hooks, scope);
+  assert.deepEqual(now.v.trashed, ['a.md']);
+  const ren = await synced();
+  ren.d.move('Notes/b.md', 'Notes/bee.md');
+  const r = await runSync(ren.v.app as any, ren.d.drive as any, ren.s, ren.state, hooks, scope);
+  assert.equal(ren.v.text('b.md'), undefined);
+  assert.equal(ren.v.text('bee.md'), 'B');
+  assert.equal(r.deletedLocal, 1);
 });
 
 test('view-only folder: a note the listing left out is not deleted either', async () => {
@@ -273,6 +306,9 @@ test('view-only folder: a note the listing left out is not deleted either', asyn
   assert.match(r.errors.join('\n'), /left it out/);
   d.hidden.clear();
   d.files.delete('S/b.md');
+  await runSync(v.app as any, d.drive as any, settings, state, hooks, ro);
+  assert.equal(v.text('Work/b.md'), 'B', 'waits before deleting here too');
+  state['Work/b.md'].missingSince = Date.now() - 6 * 60 * 1000;
   const r2 = await runSync(v.app as any, d.drive as any, settings, state, hooks, ro);
   assert.deepEqual(v.trashed, ['Work/b.md'], 'a real deletion still goes through');
   assert.deepEqual(r2.errors, []);
