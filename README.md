@@ -1,33 +1,41 @@
 # GSync
 
-Two-way sync between an Obsidian vault and a folder in Google Drive, using the Google Drive API directly.
+**Two-way sync between your Obsidian vault and a Google Drive folder.** Free, open source, and it talks to the Google Drive API directly: no middleman server, no subscription.
 
-Works on **Windows, macOS, Linux, Android, and iPad/iPhone**, including mobile devices that can't run Google Drive for Desktop.
+Works on **Windows, macOS, Linux, Android, iPhone and iPad**, including phones and tablets that can't run Google Drive for Desktop.
 
-**Available in Obsidian's Community plugins:** [community.obsidian.md/plugins/gsync](https://community.obsidian.md/plugins/gsync)
-
-**Like GSync?** It's free and open source. You can [support development via PayPal](https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G).
+[Get it from Obsidian's Community plugins](https://community.obsidian.md/plugins/gsync) · [Setup guide](#setup) · [What's new in 1.2](#whats-new-in-12) · [Support development](https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G)
 
 ---
 
-## Features
+## What GSync does
 
-- **Two-way sync**: changes on either side are copied to the other.
-- **Conflict-safe**: if a note changed in both places, nothing is overwritten. Your local version keeps the name and the Drive version is saved beside it as `note (conflict YYYY-MM-DD HHmm).md`.
-- **Deletes go to the trash**: deleted files go to Drive's trash (kept 30 days) or Obsidian's trash, never hard-deleted. Deletion sync can be turned off.
-- **Works with existing Drive folders**: point it at a folder that already holds your notes (for example one kept by Google Drive for Desktop). The first sync compares contents, so nothing is duplicated.
-- **Any Drive folder**: a path in My Drive, a folder shared with you, or a computer's folder under *Computers*: paste the folder's drive.google.com link. Shortcuts in My Drive are followed to the real folder.
-- **Several folders, several Drive folders**: sync the whole vault with one Drive folder and, say, your `Work` folder with a folder your team shares.
-- **Folders shared with you as view-only**: Drive's changes download; your edits stay on your device as `(local edit …)` copies instead of failing or overwriting the team's files.
-- **Optional settings sync** (off by default): keep Obsidian settings, themes and community plugins the same on every device, with a list of plugins to keep separate. GSync's own sign-in data and each device's window layout are never synced.
-- **Android large files**: big files move in bounded pieces (up to 16 MB at a time) with live progress, so phones don't run out of memory. Devices whose storage can't append to files (some e-ink tablets) are detected and handled automatically.
-- **Mobile-friendly**: progress is saved every 10 files, large files can be skipped, and an interrupted sync resumes where it stopped.
-- **Fast first sync**: files that already match Drive are recognized by checksum, without downloading them. Excluded folders (like `node_modules/`) aren't even scanned, and the scan's progress is shown as it goes.
-- **Your own Google credentials**: you create your own OAuth client. No third-party server stores your data or tokens.
+| | |
+|---|---|
+| **Syncs both ways** | Edits, new files and deletions on either side reach the other, on startup, on a timer, soon after you edit, or when you tap Sync now. |
+| **Never overwrites a conflict** | If a note changed in both places, you keep both: yours keeps the name, Drive's is saved beside it as a `(conflict …)` copy. |
+| **Protects against mass deletion** | A sync that would delete more than 50 files, or empty one side, deletes nothing and asks you first. Deleted files go to a trash, never deleted for good. |
+| **Works with the Drive folder you already have** | Point it at a folder that already holds your notes, for example one kept by Google Drive for Desktop. The first sync compares contents, so nothing is duplicated. |
+| **Any Drive folder** | A path in My Drive, a folder shared with you, or a computer's folder under *Computers*. Sync extra vault folders with their own Drive folders too. |
+| **Fast on big vaults** | Several files at once, and between daily full scans it reads only what changed in Drive. |
+| **Phone-friendly** | Large files move in small pieces with live progress, progress is saved as it goes, and an interrupted sync picks up where it stopped. |
+| **Optional settings sync** | Keep settings, themes and plugins the same on every device. Off until you turn it on. |
+| **Your own Google sign-in** | You create your own Google OAuth client, so your files and sign-in go only between your device and Google. |
 
-### For businesses: the GSync Teams add-on
+**For businesses:** the paid [GSync Teams add-on](#gsync-teams-add-on) adds Shared Drives and lets you manage who can view or edit each synced folder from inside Obsidian. GSync itself stays free and complete.
 
-GSync is free and complete on its own. **GSync Teams** is a separate, paid add-on plugin for businesses that keep documentation in Google Drive: it lets GSync sync folders in **Shared Drives**, and lets you **manage who can view or edit each synced folder** from inside Obsidian. See [GSync Teams](#gsync-teams-add-on) below.
+---
+
+## What's new in 1.2
+
+- **Deletion limit.** A sync that would delete more files than the limit (50 by default), or delete everything on one side, deletes nothing, syncs the rest and tells you why. Run **Sync now, allowing deletions** to go ahead once.
+- **Missing Drive folder stops the sync.** If a folder that has synced before is moved, renamed or deleted in Drive, GSync stops and changes nothing, instead of making a new empty folder.
+- **Checks before every deletion.** Before deleting a note on your device, GSync asks Drive about that exact file and keeps it if Drive still has it. Before trashing a file in Drive, it checks that Drive's copy hasn't changed.
+- **Faster syncs.** Several files sync at once (4 on desktop, 2 on iPhone and iPad), and between daily full scans GSync reads only what changed in Drive.
+- **Sync soon after edits.** Optionally, a sync starts shortly after you stop editing.
+- **Safer sign-in.** GSync now sends its Google sign-in only to the Google Drive API, including requests from add-ons.
+
+The full list is in the [changelog](CHANGELOG.md).
 
 ---
 
@@ -35,57 +43,45 @@ GSync is free and complete on its own. **GSync Teams** is a separate, paid add-o
 
 Many Google Drive sync plugins expect to own their Drive folder: start from an empty vault, sync only through the plugin, and nothing else may touch the folder. GSync is built for the opposite case. Your notes already live in Google Drive, and you want them on your phone and tablet too.
 
-- **Works alongside Google Drive for Desktop and existing folders.** GSync sees every file in the folder you choose, however it got there: uploaded by Drive for Desktop, added through the Drive website, or synced by GSync from another device.
-- **No empty-vault requirement.** Point GSync at a vault that already has notes and a Drive folder that already has notes. The first sync compares contents and only transfers what differs.
-- **Catches edits made outside Obsidian.** Changes are detected by comparing files on every sync (timestamps, sizes, and Drive checksums), not by watching edits inside the app. Files changed by another editor, a script, or while Obsidian was closed are still picked up.
-- **Never silently picks a winner.** When a note changed on both sides, you keep both versions: yours keeps the name, and the Drive version is saved beside it as a conflict copy.
-- **Safe to interrupt.** Progress is saved every 10 files. If the app closes, crashes, or loses its connection mid-sync, the next sync resumes where it stopped.
-- **No middleman server.** Files and tokens go directly between your device and Google, using your own Google OAuth client. The only other piece is a static redirect page used during sign-in, which you can host yourself.
-- **Full two-way sync, automatically.** Every sync runs in both directions: on startup, on a timer, or when you tap Sync now.
+- **Works alongside Google Drive for Desktop.** GSync sees every file in the folder you choose, however it got there.
+- **No empty-vault requirement.** Point it at a vault and a Drive folder that both already have notes. Only what differs is transferred.
+- **Catches edits made outside Obsidian.** Files changed by another editor, a script, or while Obsidian was closed are still picked up.
+- **Safe to interrupt.** If the app closes or loses its connection mid-sync, the next sync resumes where it stopped.
 
 ### When something else may fit better
 
-GSync makes deliberate trade-offs:
-
-- **Setup takes about 5–10 minutes**, because you create your own Google Cloud OAuth client (Google's Personal mode makes this quick). Plugins that sign you in through their own service are quicker to set up, in exchange for routing sign-in through the developer's server.
-- **Settings sync is off by default.** Turn it on per device if you want the same settings, themes and plugins everywhere.
-- **A folder set by path follows the path.** If you rename or move it in Google Drive, update the path in GSync's settings, or set the folder by its drive.google.com link instead, which keeps working after a rename or move.
-
----
-
-## Requirements and disclosures
-
-- **Google account required.** You also need a free Google Cloud project to create your own OAuth client (setup below).
-- **Free.** GSync has no paid features. The separate GSync Teams add-on is a different plugin, sold separately.
-- **Network use.** GSync connects to:
-  - `accounts.google.com` and `oauth2.googleapis.com`: Google sign-in and refreshing access tokens.
-  - `www.googleapis.com`: the Google Drive API, to list, download, upload, and trash files in the folder you choose.
-  - `dg0988.github.io` (only during sign-in, and only if you keep the default redirect page): a static page in this repository ([`docs/callback.html`](docs/callback.html)) that hands Google's one-time sign-in code back to Obsidian through an `obsidian://` link. It has no server-side code and stores nothing. You can host your own copy instead.
-- **Vault access.** To compare your vault with Drive, GSync lists every file in the vault (except excluded files, hidden files, and the vault's config folder) and reads or writes only the files it syncs. With settings sync turned on, it also reads and writes files in the vault's config folder (never GSync's own folder or the window-layout files).
-- **Clipboard.** GSync only *writes* to the clipboard, and only when you ask: the **Copy refresh token** button, or copying the sign-in link if your browser can't be opened. It never reads the clipboard.
-- No telemetry, analytics, or ads. Nothing is sent anywhere except Google.
+- **Setup takes about 5 to 10 minutes**, because you create your own Google Cloud OAuth client (Google's Personal mode makes this quick). Plugins that sign you in through their own service are quicker to set up, in exchange for routing sign-in through the developer's server.
+- **Sync runs only while Obsidian is open.**
+- **A folder set by path follows the path.** If you rename or move it in Drive, GSync stops and asks you to update the path. Set the folder by its drive.google.com link instead and it keeps working after a rename or move.
 
 ---
 
 ## ⚠️ Don't double-sync
 
-If a device's vault already lives inside **Google Drive for Desktop** (e.g. `G:\My Drive\...`, or a folder Drive for Desktop syncs from your computer, shown under *Computers* in Drive), Drive for Desktop is already syncing it. Don't also run GSync on that device against the same Drive folder, or two sync engines will fight over the same files.
-
-A common setup:
+If a device's vault already lives inside **Google Drive for Desktop** (for example `G:\My Drive\...`, or a folder shown under *Computers* in Drive), Drive for Desktop is already syncing it. Don't also run GSync on that device against the same Drive folder, or two sync engines will fight over the same files.
 
 | Device | Vault location | Sync method |
 |---|---|---|
-| Windows/Mac computer | Inside the Google Drive for Desktop folder, or a local folder Drive for Desktop syncs (*Computers*) | Google Drive for Desktop (GSync off, or auto-sync set to 0) |
+| Windows or Mac computer | Inside Google Drive for Desktop's folder, or a local folder it syncs (*Computers*) | Google Drive for Desktop (GSync off, or auto-sync set to 0) |
 | Android phone | Local storage | GSync |
-| iPad / iPhone | On My iPad / On My iPhone | GSync |
+| iPhone or iPad | On My iPhone / On My iPad | GSync |
 
-Also disable any other sync plugin that points at the same folder.
+Also turn off any other sync plugin that points at the same folder.
 
 ---
 
-## 1. Create a Google OAuth client (one time)
+## Setup
 
-### Option A: Personal mode (recommended)
+Four steps, about 10 minutes the first time. Steps 3 and 4 are repeated on each device.
+
+1. [Create a Google OAuth client](#1-create-a-google-oauth-client-one-time) (one time)
+2. [Install GSync](#2-install)
+3. [Sign in](#3-sign-in-on-each-device)
+4. [Choose a Drive folder and sync](#4-choose-a-drive-folder-and-sync)
+
+### 1. Create a Google OAuth client (one time)
+
+#### Option A: Personal mode (recommended)
 
 Google's **Personal mode** makes a sign-in client that only your own Google account can use. There's no consent screen to fill in, no publishing, no verification, no home page or privacy policy, no "unverified app" warning, and sign-in doesn't expire after 7 days. Each person who uses GSync makes their own.
 
@@ -101,7 +97,7 @@ Google's **Personal mode** makes a sign-in client that only your own Google acco
 
 Personal mode is a one-time choice for a project. If you already made a project the other way, create a new one for this.
 
-### Option B: External or Internal app
+#### Option B: External or Internal app
 
 Use this if Personal mode isn't available to you, or you want one client for several Google accounts. It takes more steps than Option A.
 
@@ -127,36 +123,15 @@ Use this if Personal mode isn't available to you, or you want one client for sev
      ```
    Copy the **Client ID** and **Client secret**.
 
----
+### 2. Install
 
-## 2. Install
+**From Community plugins (recommended).** In Obsidian, go to **Settings → Community plugins → Browse**, search **GSync**, then install and enable it. Or open [its directory page](https://community.obsidian.md/plugins/gsync) and click **Add to Obsidian**. Updates arrive through Obsidian's plugin updates.
 
-### From Community plugins (recommended)
+**With BRAT (beta versions).** Install **BRAT** from Community plugins, then **Add beta plugin** → `dg0988/ObsidianGSync`.
 
-GSync is published in Obsidian's community directory: [community.obsidian.md/plugins/gsync](https://community.obsidian.md/plugins/gsync)
+**Manually.** Download `main.js` and `manifest.json` from the [latest release](https://github.com/dg0988/ObsidianGSync/releases/latest) into `<your vault>/.obsidian/plugins/gsync/`, fully restart Obsidian, and enable **GSync** under Community plugins. (On iPhone and iPad the Files app hides `.obsidian`; use BRAT, or an app like a-Shell to create the folder.)
 
-- On the directory page, click **Add to Obsidian**, or
-- In Obsidian, go to **Settings → Community plugins → Browse**, search **GSync**, then install and enable it.
-
-Updates arrive through Obsidian's built-in plugin updates.
-
-### With BRAT (beta versions)
-
-Only needed if you want to test unreleased versions. Install **BRAT** from Community plugins, then **Add beta plugin** → `dg0988/ObsidianGSync`.
-
-### Manual
-
-Download `main.js` and `manifest.json` from the [latest release](https://github.com/dg0988/ObsidianGSync/releases/latest) into:
-
-```
-<your vault>/.obsidian/plugins/gsync/
-```
-
-Then fully restart Obsidian and enable **GSync** under Community plugins. (On iPad/iPhone the Files app hides `.obsidian`; use BRAT, or an app like a-Shell to create the folder.)
-
----
-
-## 3. Sign in (on each device)
+### 3. Sign in (on each device)
 
 1. **Settings → GSync**: paste the **Client ID** and **Client secret**.
 2. Tap **Sign in with Google**. Your browser opens.
@@ -164,54 +139,52 @@ Then fully restart Obsidian and enable **GSync** under Community plugins. (On iP
 4. The browser shows a "Returning to Obsidian" page and Obsidian reopens. If it doesn't, tap **Open Obsidian** on that page.
 5. GSync shows **Signed in.**
 
-This works the same on desktop, Android, and iOS. As an alternative, you can copy a refresh token from a signed-in device (**Copy refresh token**) and paste it into **Refresh token (manual)** on another device.
+This works the same on desktop, Android and iOS. You can also copy a refresh token from a signed-in device (**Copy refresh token**) and paste it into **Refresh token (manual)** on another.
 
----
+### 4. Choose a Drive folder and sync
 
-## 4. Configure and sync
+Set **Google Drive folder** to the folder's path under *My Drive*, with `/` between folders, for example `Obsidian/Notes`. The path must match the folder's name exactly. If the folder doesn't exist yet, the first sync creates it.
 
-Set **Google Drive folder** to the folder's path under *My Drive*, using `/` between folders:
+**A folder that isn't in My Drive** (shared with you, or under *Computers*): open it at [drive.google.com](https://drive.google.com) and paste its address, for example `https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp`. `id:1AbCdEfGhIjKlMnOp` works too. GSync syncs that exact folder and never creates one. A path through a **shortcut** in My Drive also works.
 
-```
-Obsidian/Notes
-```
+Then start a sync from **Settings → GSync → Sync now**, the ribbon icon (**Sync with Google Drive**), or the command palette (**GSync: Sync now**).
 
-The path must match the Drive folder's name exactly (same spelling and capitalization). If it doesn't exist, it is created.
-
-**A folder that isn't in My Drive** (shared with you, or under *Computers* from Google Drive for Desktop): open the folder at [drive.google.com](https://drive.google.com) and paste its address into **Google Drive folder**, for example:
-
-```
-https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOp
-```
-
-`id:1AbCdEfGhIjKlMnOp` works too. GSync syncs that exact folder and never creates one. A path through a **shortcut** in My Drive also works: GSync follows the shortcut to the real folder instead of making a new one.
-
-Start a sync with any of:
-- **Settings → GSync → Sync now**
-- The ribbon icon (**Sync with Google Drive**)
-- Command palette: **GSync: Sync now**
-
-**First sync on mobile:** keep Obsidian open and the screen on until the progress notice disappears. Mobile operating systems pause apps in the background.
+**First sync on a phone or tablet:** keep Obsidian open and the screen on until the progress notice disappears. Mobile systems pause apps in the background.
 
 ---
 
 ## Settings
 
-| Setting | Default | Description |
+| Setting | Default | What it does |
 |---|---|---|
-| OAuth client ID / secret | — | From your Google Cloud **Web application** OAuth client. |
-| Refresh token (manual) | — | Filled in by signing in; or paste one from another device. |
+| OAuth client ID / secret | | From your Google Cloud **Web application** OAuth client. |
+| Refresh token (manual) | | Filled in by signing in, or paste one from another device. |
 | Sign-in redirect page | `https://dg0988.github.io/ObsidianGSync/callback.html` | Must exactly match an authorized redirect URI on your OAuth client. |
-| Google Drive folder | `Obsidian/<vault name>` | For the whole vault. Path under *My Drive* (backslashes become `/`; shortcuts are followed), or a folder's drive.google.com link or `id:<folder id>`. |
-| More folders | none | Extra vault folders, each with its own Drive folder (see below). |
-| Auto-sync every (minutes) | `10` | `0` disables auto-sync. Only runs while Obsidian is open. |
-| Sync when Obsidian starts | On | Skipped automatically if the previous sync didn't finish. |
+| Google Drive folder | `Obsidian/<vault name>` | For the whole vault: a path under *My Drive*, a folder's drive.google.com link, or `id:<folder id>`. |
+| More folders | none | Extra vault folders, each with its own Drive folder ([see below](#more-folders)). |
+| Auto-sync every (minutes) | `10` | `0` turns auto-sync off. Runs only while Obsidian is open. |
+| Sync when Obsidian starts | On | Skipped if the previous sync didn't finish. |
+| Sync soon after edits | Off | Start a sync 10 seconds to 5 minutes after you stop editing. |
 | Sync deletions | On | Off = files deleted on one side come back on the next sync. |
-| Max file size (MB) | `25` | Larger files are skipped and listed. `0` = no limit. Use ~10 on phones. |
-| Exclude | `desktop.ini`, `Thumbs.db` | One rule per line (see below). |
-| Reset sync state | — | Forgets sync history. The next sync compares every file by content; nothing is deleted. |
-| Transfer chunk size (MiB) | `16` | Android only: how much is sent or received per request. Lower it if a phone runs low on memory. |
-| Sync settings and plugins | Off | Settings sync (see below). |
+| Deletion limit | `50` | A sync that would delete more files than this, or delete everything on one side, deletes nothing and tells you. `0` = no limit. |
+| Read only Drive changes | On | Between daily full scans, read only what changed in Drive. Turn off to list every folder on every sync. |
+| Files at once | Auto | Files synced at the same time: Auto is 4 on desktop and 2 on iPhone and iPad. Android always syncs one at a time. |
+| Max file size (MB) | `25` | Larger files are skipped and listed in the sync report. `0` = no limit. Around 10 suits phones. |
+| Transfer chunk size (MiB) | `16` | Android only: how much moves per request. Lower it if a phone runs low on memory. |
+| Exclude | `desktop.ini`, `Thumbs.db` | One rule per line ([see below](#exclude-rules)). |
+| Sync notices | All notices | All notices with file lists, one short line per sync, or only errors and conflicts. Skipped and failed files are always in the sync report. |
+| Reset sync state | | Forgets sync history. The next sync compares every file by content; nothing is deleted. |
+| Sync settings and plugins | Off | [Settings sync](#settings-sync). |
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| Sync now | Syncs every folder. |
+| Sync now, allowing deletions | Syncs once without the deletion limit, after GSync held deletions back. |
+| Sync now, listing every Drive folder | Syncs once with a full scan of Drive instead of reading only changes. |
+| Show sync progress | Shows the running sync's progress. |
+| Show last sync report | What synced, what was skipped and why, and what failed. |
 
 ### More folders
 
@@ -264,23 +237,39 @@ Excluded folders aren't even scanned in Drive, so excluding big folders like `no
 
 ## How sync works
 
-GSync remembers what each file looked like on both sides at the last sync:
+GSync remembers what each file looked like on both sides at the last sync, and compares on every sync:
 
 | Situation | Result |
 |---|---|
-| Changed locally only | Uploaded |
+| Changed on this device only | Uploaded |
 | Changed in Drive only | Downloaded |
-| Changed on both sides | Local keeps the name; Drive version saved as a `(conflict …)` copy |
-| Deleted locally, unchanged in Drive | Moved to Drive trash |
-| Deleted in Drive, unchanged locally | Moved to Obsidian trash |
+| Changed on both sides | This device keeps the name; Drive's version is saved as a `(conflict …)` copy |
+| Deleted on this device, unchanged in Drive | Moved to Drive's trash (kept 30 days) |
+| Deleted in Drive, unchanged on this device | Moved to Obsidian's trash |
 | Deleted on one side, edited on the other | The edit wins; the file is restored |
-| Exists on both sides, never synced before | Contents compared (by checksum where Drive provides one); identical files are left alone |
-| View-only folder, edited here | Drive version restored; your edit kept as a `(local edit …)` copy |
+| On both sides, never synced before | Contents compared (by checksum where Drive has one); identical files are left alone |
+| View-only folder, edited here | Drive's version restored; your edit kept as a `(local edit …)` copy |
 
-**Limitations**
+### Safety checks
+
+GSync is built so that a problem looks like a stopped sync, never like deleted notes:
+
+- **Deletion limit.** Deletions are counted before any is made. Too many at once (50 by default), or emptying one side, holds them all back, syncs everything else, and tells you. **Sync now, allowing deletions** goes ahead once.
+- **A missing Drive folder stops the sync.** A folder that has synced before is never created again, so a moved or deleted folder can't make every note look deleted.
+- **A file is asked about before it's deleted here.** If Drive's folder listing doesn't show a note any more, GSync asks Drive about that file directly. It deletes the note only if Drive says the file is in the trash, deleted, or renamed. If the file was moved out of the synced folder, the note is kept and uploaded again.
+- **Drive's copy is checked before it's trashed.** If another device changed the file since the listing, it's downloaded instead.
+- **Incomplete listings stop the sync**, and two Drive folders with the same name are both read, so files in either don't look deleted.
+- **Changes are saved as they're made**, so an interrupted sync resumes where it stopped.
+
+### Reading only Drive's changes
+
+After a full scan, GSync saves a list of the Drive folder's files in its own plugin folder (`remote-cache.json`, never synced) and Drive's position in its changes feed. Later syncs ask Drive only for what changed since then. A full scan still runs on the first sync, once a day, when excludes or folder pairs change, when a synced folder is added, renamed, moved or deleted, and when anything goes wrong. Folders shared with you are always scanned in full. The saved position moves forward only after a sync with no errors.
+
+### Limitations
+
 - Renames sync as a delete plus a new file.
 - Empty folders aren't synced.
-- Google Docs/Sheets/Slides in the Drive folder are ignored.
+- Google Docs, Sheets and Slides in the Drive folder are ignored.
 - Hidden files and folders (names starting with `.`) are never synced.
 - Sync runs only while Obsidian is open and in the foreground.
 
@@ -290,33 +279,37 @@ GSync remembers what each file looked like on both sides at the last sync:
 
 | Problem | Fix |
 |---|---|
+| "nothing was deleted. This sync would delete …" | GSync held deletions back because there were more than the deletion limit, or one side was empty. Check that both the vault and the Drive folder look right. If you meant to delete those files, run **Sync now, allowing deletions**. |
+| "The Drive folder … is missing" | A folder that synced before was moved, renamed or deleted in Drive. Restore it, enter its new location, or paste its drive.google.com link. To start over in a new empty folder, enter the folder again in GSync's settings. |
+| "Drive still has this file, but its folder listing left it out" | Drive's listing missed a file. Nothing was deleted; the next sync tries again. If it keeps happening, run **Sync now, listing every Drive folder**. |
+| "Two Drive folders have the same path" (in the sync report) | Drive has two folders with the same name in one place. GSync reads both, but new files go to the first. Merge them in Drive. |
 | `redirect_uri_mismatch` | Your OAuth client must be type **Web application**, with the redirect page URL added exactly as shown in GSync's settings. |
 | Browser doesn't return to Obsidian | Tap **Open Obsidian** on the page. On Android, allow the browser to open Obsidian if asked. |
 | "This sign-in link expired…" | Sign-in must finish within 15 minutes, on the same device where it started. Tap **Sign in with Google** again. |
 | "Access blocked" / `access_denied` | Add your account as a test user on the consent screen, or publish the app. |
-| Publishing asks for a home page or privacy policy | Easiest: make a new project in **Personal mode** (step 1, Option A), which needs no publishing. Or enter GSync's home page and privacy policy URLs on the Branding page (step 1, Option B, step 4). |
+| Publishing asks for a home page or privacy policy | Easiest: make a new project in **Personal mode** (step 1, Option A). Or enter GSync's home page and privacy policy URLs on the Branding page (Option B, step 4). |
 | `client_user_mismatch` | A Personal mode client only works for the Google account that created it. Sign in with that account, or make a client with the account you want to sync. |
-| `invalid_grant`, or sign-in expires every ~7 days | Publish the OAuth app to **In production** (or make a **Personal mode** client, which never expires this way), then sign in again. |
+| `invalid_grant`, or sign-in expires every ~7 days | Publish the OAuth app to **In production** (or use a **Personal mode** client), then sign in again. |
 | `Drive API 403` on first sync | Enable the **Google Drive API** for your project. |
-| A new, empty folder appeared in Drive | The folder path doesn't match. Check spelling and capitalization, and use `/` between folders, or paste the folder's drive.google.com link instead (GSync never creates a folder for a link). Delete the stray folder. |
-| Can't find a folder under *Computers* or *Shared with me* | Those aren't in My Drive, so a path can't reach them. Paste the folder's drive.google.com link into **Google Drive folder**. |
-| The first sync stays on "scanning Drive…" for a long time | Big trees take a while to list. Exclude folders you don't need in Obsidian, such as `node_modules/`, `.venv` or `build/`: excluded folders aren't scanned. |
+| A new, empty folder appeared in Drive on the first sync | The folder path doesn't match an existing folder. Check spelling and capitalization, or paste the folder's drive.google.com link instead. Delete the stray folder. |
+| Can't find a folder under *Computers* or *Shared with me* | Those aren't in My Drive, so a path can't reach them. Paste the folder's drive.google.com link. |
+| The first sync stays on "scanning Drive…" for a long time | Big trees take a while to list the first time. Exclude folders you don't need in Obsidian, such as `node_modules/`; excluded folders aren't scanned. Later syncs read only changes. |
 | "The last sync didn't finish…" | Obsidian closed or crashed mid-sync. Progress was saved; tap **Sync now** to resume. |
-| Obsidian crashes during the first mobile sync | Lower **Transfer chunk size** to 4 or 1, and leave the app on one note until the sync finishes. |
-| "Incomplete staged file" on Android | Update GSync: devices that can't append to files are handled since 1.1.2. If it still appears, please [open an issue](https://github.com/dg0988/ObsidianGSync/issues) with the full message. |
-| "Folders in Shared Drives need the GSync Teams add-on" | Install and activate the GSync Teams add-on (the **Get GSync Teams** link next to the message opens its page). Folders shared with you in My Drive work without it. |
+| Obsidian crashes during the first sync on a phone | Lower **Transfer chunk size** to 4 or 1 (Android) or **Files at once** to 1 (iPhone/iPad), and stay on one note until the sync finishes. |
+| "Incomplete staged file" on Android | Update GSync. If it still appears, please [open an issue](https://github.com/dg0988/ObsidianGSync/issues) with the full message. |
+| "Folders in Shared Drives need the GSync Teams add-on" | Install and activate GSync Teams (the **Get GSync Teams** link next to the message opens its page). Folders shared with you in My Drive work without it. |
 | `Shared drive "…" not found` | Use the Shared Drive's exact name after `Shared drives/`, and check that your account is a member. |
-| "Drive did not keep the modified time while setting the created time" | GSync stopped sending created times on their own from this device, so no more files get a wrong modified time. Uploads still send them. To try again, tap **Send again** next to **Created times** in GSync's settings. |
-| "(local edit …)" files appear | That folder is view-only for you. Ask the folder's owner for Editor access, or move your changes to a folder you own. |
+| "Drive did not keep the modified time while setting the created time" | GSync stopped sending created times on their own from this device. Uploads still send them. To try again, tap **Send again** next to **Created times** in GSync's settings. |
+| "(local edit …)" files appear | That folder is view-only for you. Ask the owner for Editor access, or move your changes to a folder you own. |
 | "Restart Obsidian to apply them" | Settings sync brought new settings or plugins. Restart Obsidian. |
 
-Errors are logged to the developer console (desktop: **Ctrl+Shift+I**) with the prefix `[gsync]`.
+Errors are also logged to the developer console (desktop: **Ctrl+Shift+I**) with the prefix `[gsync]`.
 
 ---
 
 ## GSync Teams add-on
 
-GSync Teams is a separate plugin that works together with GSync. It's for businesses that keep their documentation in Google Drive:
+GSync Teams is a separate, paid plugin that works together with GSync, for businesses that keep their documentation in Google Drive:
 
 - **Shared Drives**: sync a vault folder with a folder in a Shared Drive (`Shared drives/<drive name>/<folder>`), so documentation belongs to the business, not to one person's account.
 - **Manage access**: a people icon next to each synced folder shows who has access, and lets you add people as Viewer, Commenter or Editor, change roles, or remove access. Google Drive enforces these roles in every app.
@@ -325,12 +318,20 @@ GSync does all the syncing either way; the add-on never syncs files itself. Inst
 
 ---
 
-## Security and privacy
+## Requirements, privacy and security
 
-- Files go directly between your device and Google's API.
-- Your client ID, client secret, and refresh token are stored only in each device's `.obsidian/plugins/gsync/data.json`. **Never commit or share that file.** The refresh token grants access to your Google Drive.
+- **Google account required**, plus a free Google Cloud project for your own OAuth client.
+- **Free.** GSync has no paid features. GSync Teams is a different plugin, sold separately.
+- **Network use.** GSync connects only to:
+  - `accounts.google.com` and `oauth2.googleapis.com`: Google sign-in and refreshing access tokens.
+  - `www.googleapis.com`: the Google Drive API, to list, download, upload and trash files in the folders you choose. GSync sends its sign-in nowhere else, including for add-ons.
+  - `dg0988.github.io` (only during sign-in, and only with the default redirect page): a static page in this repository ([`docs/callback.html`](docs/callback.html)) that hands Google's one-time sign-in code back to Obsidian. It has no server code and stores nothing. You can host your own copy.
+- **Vault access.** GSync lists every file in the vault (except excluded files, hidden files and the config folder) and reads or writes only the files it syncs. With settings sync on, it also reads and writes the vault's config folder (never GSync's own folder or the window-layout files). It keeps its sync history and a list of Drive's files in its own plugin folder.
+- **Clipboard.** GSync only *writes* to the clipboard, and only when you ask (**Copy refresh token**, or the sign-in link if your browser can't be opened).
+- **No telemetry, analytics or ads.**
+- Your client ID, client secret and refresh token are stored only in each device's `.obsidian/plugins/gsync/data.json`. **Never commit or share that file**: the refresh token grants access to your Google Drive. Settings sync never copies it.
 - Sign-in uses PKCE. The code passed through the redirect page is useless without the secret verifier that stays on your device.
-- GSync requests the full Drive scope (`https://www.googleapis.com/auth/drive`) so it can see files already in your folder that it didn't create, including folders shared with you and under *Computers*. It only reads and writes inside the folders you configure, and never changes who has access to a folder (only the GSync Teams add-on does that, when you ask it to).
+- GSync asks for the full Drive scope (`https://www.googleapis.com/auth/drive`) so it can see files already in your folder that it didn't create, including folders shared with you and under *Computers*. It reads and writes only inside the folders you choose, and never changes who has access (only GSync Teams does that, when you ask it to).
 - To revoke access everywhere, remove the app at <https://myaccount.google.com/permissions>.
 
 ---
@@ -369,9 +370,7 @@ gh attestation verify main.js --repo dg0988/ObsidianGSync
 
 ## Support
 
-GSync is free, open source, and maintained in my spare time. If it saves you a subscription or a headache, you can support development:
-
-[**Donate via PayPal**](https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G)
+GSync is free, open source, and maintained in my spare time. If it saves you a subscription or a headache, you can [support development via PayPal](https://www.paypal.com/donate/?hosted_button_id=N8NVQRB353E2G).
 
 Bug reports and feature requests are just as welcome: [open an issue](https://github.com/dg0988/ObsidianGSync/issues).
 
