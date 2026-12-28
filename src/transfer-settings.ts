@@ -14,3 +14,18 @@ export function assertTransferChunkBytes(bytes: number): void {
     throw new Error('Unsupported transfer chunk size');
   }
 }
+
+/** Files synced at the same time with the setting on Auto (0): desktop, then iPhone/iPad. */
+export const DEFAULT_FILES_AT_ONCE = 4;
+export const MOBILE_FILES_AT_ONCE = 2;
+export const MAX_FILES_AT_ONCE = 8;
+
+/**
+ * The "Files at once" setting as a usable number, 1 to 8. 0 or missing means Auto: 4 on desktop,
+ * 2 on iPhone/iPad, where several large files in memory at once could crash the app.
+ */
+export function filesAtOnce(value: unknown, mobile = false): number {
+  const n = Math.floor(Number(value ?? 0));
+  if (!Number.isFinite(n) || n <= 0) return mobile ? MOBILE_FILES_AT_ONCE : DEFAULT_FILES_AT_ONCE;
+  return Math.min(MAX_FILES_AT_ONCE, n);
+}

@@ -1,7 +1,7 @@
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type GSyncPlugin from "./main";
 import { DEFAULT_REDIRECT } from "./auth";
-import { DEFAULT_TRANSFER_CHUNK_MIB, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
+import { DEFAULT_TRANSFER_CHUNK_MIB, MAX_FILES_AT_ONCE, normalizeTransferChunkSizeMiB, TRANSFER_CHUNK_OPTIONS_MIB } from "./transfer-settings";
 import { ConfigSyncSettings, DEFAULT_CONFIG_SYNC } from "./config-sync";
 import { isSharedDrivePath } from "./drive";
 import { appendTeamsLink, TEAMS_NEEDED } from "./teams-offer";
@@ -29,9 +29,22 @@ export interface GSyncSettings {
   autoSyncMinutes: number;
   syncOnStartup: boolean;
   propagateDeletes: boolean;
+  /**
+   * A sync that would delete more files than this (both sides together) deletes none and says so.
+   * 0 = no limit.
+   */
+  maxDeletesPerSync: number;
+  /** Minutes a file must stay deleted in Drive before the local copy is deleted; 0 = right away. */
+  driveDeleteWaitMinutes: number;
   excludes: string;
   maxFileSizeMB: number;
   transferChunkSizeMiB: number;
+  /** Read only Drive's changes between full listings (issue #17). Missing in older settings = on. */
+  readChangesOnly?: boolean;
+  /** Start a sync this many seconds after the last edit; 0 = off. */
+  syncAfterEditsSeconds: number;
+  /** Files synced at the same time on desktop and iPhone/iPad; 0 = Auto (Android: always 1). */
+  filesAtOnce: number;
   /** How much GSync says when a sync finishes. */
   notices: NoticeMode;
   /** Extra vault folders, each synced with its own Drive folder. */
@@ -54,9 +67,14 @@ export const DEFAULT_SETTINGS: GSyncSettings = {
   autoSyncMinutes: 10,
   syncOnStartup: true,
   propagateDeletes: true,
+  maxDeletesPerSync: 50,
+  driveDeleteWaitMinutes: 5,
   excludes: "# One rule per line. Hidden files/folders and the vault config folder are always skipped.\n# Examples:  node_modules/   /Templates/   *.tmp   desktop.ini\ndesktop.ini\nThumbs.db\n",
   maxFileSizeMB: 25,
   transferChunkSizeMiB: DEFAULT_TRANSFER_CHUNK_MIB,
+  filesAtOnce: 0,
+  readChangesOnly: true,
+  syncAfterEditsSeconds: 0,
   notices: "all",
   pairs: [],
   configSync: { ...DEFAULT_CONFIG_SYNC },
@@ -274,11 +292,60 @@ export class GSyncSettingTab extends PluginSettingTab {
     );
 
     new Setting(containerEl)
+      .setName("Wait before deleting here")
+      .setDesc("A file deleted in Drive is deleted on this device only once it has stayed deleted this long, because Drive can hide files for a while, for example while a folder is restored from its trash. It's removed at the first sync after the wait.")
+      .addDropdown((d) => {
+        for (const [mins, label] of [[0, "Don't wait"], [5, "5 minutes"], [15, "15 minutes"], [60, "1 hour"]] as const) d.addOption(String(mins), label);
+        d.setValue(String(s.driveDeleteWaitMinutes ?? 5)).onChange(async (v) => {
+          s.driveDeleteWaitMinutes = Math.max(0, parseInt(v, 10) || 0);
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Sync soon after edits")
+      .setDesc("While Obsidian is open, a sync starts this long after you stop editing, instead of waiting for the next auto-sync.")
+      .addDropdown((d) => {
+        for (const [secs, label] of [[0, "Off"], [10, "10 seconds"], [30, "30 seconds"], [60, "1 minute"], [300, "5 minutes"]] as const) d.addOption(String(secs), label);
+        d.setValue(String(s.syncAfterEditsSeconds ?? 0)).onChange(async (v) => {
+          s.syncAfterEditsSeconds = Math.max(0, parseInt(v, 10) || 0);
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Read only Drive changes")
+      .setDesc(
+        "Between full listings, a sync reads only what changed in Drive since the last one, which is much faster on big vaults. " +
+          "Every Drive folder is still listed once a day, after any problem, when a folder changes, and for folders shared with you. " +
+          "\"Sync now, listing every Drive folder\" in the command palette lists everything once."
+      )
+      .addToggle((t) =>
+        t.setValue(s.readChangesOnly !== false).onChange(async (v) => {
+          s.readChangesOnly = v;
+          await this.plugin.saveAll();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Sync deletions")
       .setDesc("Deleting a note on one side moves it to the trash on the other (Drive trash / Obsidian trash). Off = deleted files come back on next sync.")
       .addToggle((t) =>
         t.setValue(s.propagateDeletes).onChange(async (v) => {
           s.propagateDeletes = v;
+          await this.plugin.saveAll();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Deletion limit")
+      .setDesc(
+        "A sync that would delete more files than this (on this device and in Drive together), or delete everything on one side, deletes nothing and tells you. " +
+          "Run \"Sync now, allowing deletions\" from the command palette to go ahead once. 0 = no limit."
+      )
+      .addText((t) =>
+        t.setValue(String(s.maxDeletesPerSync)).onChange(async (v) => {
+          s.maxDeletesPerSync = Math.max(0, parseInt(v, 10) || 0);
           await this.plugin.saveAll();
         })
       );
@@ -311,6 +378,19 @@ export class GSyncSettingTab extends PluginSettingTab {
         for (const size of TRANSFER_CHUNK_OPTIONS_MIB) dropdown.addOption(String(size), String(size));
         dropdown.setValue(String(normalizeTransferChunkSizeMiB(s.transferChunkSizeMiB))).onChange(async (value) => {
           s.transferChunkSizeMiB = normalizeTransferChunkSizeMiB(Number(value));
+          await this.plugin.saveAll();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Files at once")
+      .setDesc("How many files sync at the same time. More is faster on big vaults; 1 syncs one file at a time. Auto is 4 on desktop and 2 on iPhone and iPad. Android always syncs one at a time.")
+      .addDropdown((dropdown) => {
+        dropdown.addOption("0", "Auto");
+        for (let n = 1; n <= MAX_FILES_AT_ONCE; n++) dropdown.addOption(String(n), String(n));
+        const current = Math.floor(Number(s.filesAtOnce ?? 0));
+        dropdown.setValue(String(current >= 1 && current <= MAX_FILES_AT_ONCE ? current : 0)).onChange(async (value) => {
+          s.filesAtOnce = Math.max(0, Math.min(MAX_FILES_AT_ONCE, Math.floor(Number(value)) || 0));
           await this.plugin.saveAll();
         });
       });

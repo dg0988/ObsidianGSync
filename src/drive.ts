@@ -3,6 +3,7 @@ import { requestUrl, RequestUrlResponse } from "obsidian";
 import { downloadChunks, uploadChunks, BinarySource, ByteProgress, UploadTarget } from "./drive-transfer";
 import { withTimes } from "./modified-time";
 import { DRIVE_FILE_FIELDS as FIELDS } from "./remote-metadata";
+import type { DriveChange } from "./remote-cache";
 
 const API = "https://www.googleapis.com/drive/v3";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3";
@@ -27,7 +28,27 @@ export interface RemoteTree {
   files: Map<string, RemoteFile>; // vault-relative path -> file
   folders: Map<string, string>; // vault-relative folder path -> folder id ("" = root)
   warnings: string[];
+  /** Extra Drive files with the same path as one in `files` (same name in one folder, or in two folders with the same name). */
+  duplicates?: Map<string, RemoteFile[]>;
 }
+
+/** What Drive says about one file, asked directly rather than through a folder listing. */
+export interface FileStatus {
+  /** False when Drive answers 404: deleted for good, or no longer shared with this account. */
+  exists: boolean;
+  trashed: boolean;
+  parents: string[];
+}
+
+/** A Drive API error, with its HTTP status. */
+export class DriveApiError extends Error {
+  constructor(readonly status: number, detail: string) {
+    super(`Drive API ${status}: ${detail}`);
+  }
+}
+
+/** A Drive folder GSync synced before is gone, and GSync was asked not to create it again. */
+export class MissingFolderError extends Error {}
 
 interface ShortcutOrFolder {
   id: string;
@@ -40,6 +61,7 @@ interface ShortcutOrFolder {
 interface FileList {
   files: RemoteFile[];
   nextPageToken?: string;
+  incompleteSearch?: boolean;
 }
 
 function q(s: string): string {
@@ -96,6 +118,33 @@ export function withAllDrives(url: string): string {
   return url + (url.includes("?") ? "&" : "?") + "supportsAllDrives=true";
 }
 
+/** The only addresses GSync sends its Google sign-in to. */
+const DRIVE_ORIGIN = "https://www.googleapis.com";
+const DRIVE_PATHS = ["/drive/v3/", "/upload/"];
+
+/**
+ * Throws unless `url` is a Google Drive API address. Every request GSync signs passes through
+ * this, add-on requests included, so the sign-in can't be sent anywhere else.
+ */
+export function assertDriveUrl(url: string): void {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error("GSync only sends its Google sign-in to the Google Drive API, and this is not a web address.");
+  }
+  // Resumable upload sessions continue at the address Drive returns, under /upload/ on a
+  // googleapis.com host.
+  const uploadSession = u.protocol === "https:" && u.hostname.endsWith(".googleapis.com") && u.pathname.startsWith("/upload/");
+  const driveApi = u.origin === DRIVE_ORIGIN && DRIVE_PATHS.some((p) => u.pathname.startsWith(p));
+  if (u.username || u.password || u.port || !(driveApi || uploadSession)) {
+    throw new Error(`GSync only sends its Google sign-in to the Google Drive API, not to ${u.origin}${u.pathname}.`);
+  }
+}
+
+/** Headers an add-on may not set: GSync sets the sign-in itself. */
+const MANAGED_HEADERS = new Set(["authorization", "host", "cookie", "proxy-authorization"]);
+
 export interface FolderAccess {
   canEdit: boolean;
   inSharedDrive: boolean;
@@ -119,7 +168,13 @@ export class DriveClient {
     url: string,
     opts: { method?: string; body?: string | ArrayBuffer; contentType?: string; headers?: Record<string, string>; retry?: boolean } = {}
   ): Promise<RequestUrlResponse> {
+    assertDriveUrl(url);
     url = withAllDrives(url);
+    // A POST that failed with a server error may still have created the file or folder:
+    // repeating it could make a duplicate. Only "too many requests", which Drive refuses
+    // before doing anything, is retried.
+    const method = (opts.method ?? "GET").toUpperCase();
+    const retryServerErrors = method !== "POST";
     for (let attempt = 0; ; attempt++) {
       const token = await this.getToken();
       const r = await requestUrl({
@@ -130,7 +185,7 @@ export class DriveClient {
         headers: { ...opts.headers, Authorization: `Bearer ${token}` },
         throw: false,
       });
-      if ((r.status === 429 || r.status >= 500) && opts.retry !== false && attempt < 4) {
+      if ((r.status === 429 || (r.status >= 500 && retryServerErrors)) && opts.retry !== false && attempt < 4) {
         await sleep(1000 * 2 ** attempt);
         continue;
       }
@@ -141,7 +196,7 @@ export class DriveClient {
         } catch {
           /* binary body */
         }
-        throw new Error(`Drive API ${r.status}: ${detail}`);
+        throw new DriveApiError(r.status, detail);
       }
       return r;
     }
@@ -167,6 +222,9 @@ export class DriveClient {
       if (pageToken) params.set("pageToken", pageToken);
       const r = await this.req(`${API}/files?${params.toString()}`);
       const body = r.json as FileList;
+      // Working from part of a folder would look like deleted files: stop instead.
+      if (!Array.isArray(body?.files)) throw new Error("Drive returned a folder listing without a file list; retry sync");
+      if (body.incompleteSearch) throw new Error("Drive returned an incomplete folder listing; retry sync");
       out.push(...body.files);
       pageToken = body.nextPageToken ?? "";
     } while (pageToken);
@@ -188,15 +246,19 @@ export class DriveClient {
   /**
    * Find (or create) a direct child folder by name. A shortcut to a folder (how "Shared with me"
    * folders are added to My Drive) counts as that folder, so the shared folder itself is synced.
+   * With two folders of the same name, the oldest is used, so every sync and every device picks
+   * the same one. With `create` false, a missing folder throws MissingFolderError.
    */
-  async ensureChildFolder(parentId: string, name: string): Promise<string> {
+  async ensureChildFolder(parentId: string, name: string, create = true): Promise<string> {
     const params = this.listParams(
       `'${q(parentId)}' in parents and name = '${q(name)}' and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}') and trashed = false`,
       "files(id, mimeType, shortcutDetails(targetId, targetMimeType))",
       parentId
     );
+    params.set("orderBy", "createdTime");
     const r = await this.req(`${API}/files?${params.toString()}`);
-    const found = (r.json as { files: ShortcutOrFolder[] }).files;
+    const found = (r.json as { files?: ShortcutOrFolder[] }).files;
+    if (!Array.isArray(found)) throw new Error("Drive returned a folder search without a file list; retry sync");
     const folder = found.find((f) => f.mimeType === FOLDER_MIME);
     if (folder) {
       const driveId = this.driveOf.get(parentId);
@@ -205,6 +267,7 @@ export class DriveClient {
     }
     const shortcut = found.find((f) => f.shortcutDetails?.targetMimeType === FOLDER_MIME && f.shortcutDetails.targetId);
     if (shortcut?.shortcutDetails?.targetId) return this.folderById(shortcut.shortcutDetails.targetId);
+    if (!create) throw new MissingFolderError(name);
     return this.createFolder(name, parentId);
   }
 
@@ -238,19 +301,28 @@ export class DriveClient {
     this.driveOf.set(folderId, driveId);
   }
 
-  /** Authorized Google Drive API request, with GSync's retries. For add-ons. */
-  request(
+  /**
+   * Authorized Google Drive API request, with GSync's retries. For add-ons: only Google Drive API
+   * addresses, and no headers that would replace GSync's sign-in.
+   */
+  async request(
     url: string,
     opts: { method?: string; body?: string | ArrayBuffer; contentType?: string; headers?: Record<string, string>; retry?: boolean } = {}
   ): Promise<RequestUrlResponse> {
+    assertDriveUrl(url);
+    for (const name of Object.keys(opts.headers ?? {})) {
+      if (MANAGED_HEADERS.has(name.toLowerCase())) throw new Error(`GSync add-on requests can't set the ${name} header.`);
+    }
     return this.req(url, opts);
   }
 
   /**
    * Resolve a folder path, creating missing folders. "Obsidian/My Vault" is under My Drive;
    * "Shared drives/Company/Notes" is inside the Shared Drive named "Company".
+   * With `create: false` a missing folder is not created: GSync passes it once a folder has been
+   * synced, because a new empty folder in its place would look as if every file was deleted.
    */
-  async ensureFolderPath(path: string): Promise<string> {
+  async ensureFolderPath(path: string, opts: { create?: boolean } = {}): Promise<string> {
     const byId = folderIdFromSpec(path);
     if (byId) {
       const key = `id:${byId}`;
@@ -273,7 +345,18 @@ export class DriveClient {
       this.driveOf.set(parent, parent);
       rest = segments.slice(2);
     }
-    for (const name of rest) parent = await this.ensureChildFolder(parent, name);
+    try {
+      for (const name of rest) parent = await this.ensureChildFolder(parent, name, opts.create !== false);
+    } catch (e) {
+      if (e instanceof MissingFolderError) {
+        throw new MissingFolderError(
+          `The Drive folder "${segments.join("/")}" is missing (moved, renamed or deleted in Drive). ` +
+            "GSync stopped instead of treating every synced file as deleted, and changed nothing. " +
+            "Restore the folder, or enter its new location in GSync's settings. To start over in a new empty folder, enter the folder again in GSync's settings."
+        );
+      }
+      throw e;
+    }
     this.pathCache.set(key, parent);
     return parent;
   }
@@ -297,6 +380,8 @@ export class DriveClient {
   ): Promise<RemoteTree> {
     const files = new Map<string, RemoteFile>();
     const folders = new Map<string, string>([["", rootId]]);
+    const duplicates = new Map<string, RemoteFile[]>();
+    const visited = new Set<string>([rootId]);
     const warnings: string[] = [];
     const queue: [string, string][] = [["", rootId]];
     let listedFolders = 0, items = 0;
@@ -315,14 +400,21 @@ export class DriveClient {
         if (isFolder) {
           const driveId = this.driveOf.get(id);
           if (driveId) this.driveOf.set(f.id, driveId);
-          if (!folders.has(path)) {
-            folders.set(path, f.id);
+          if (!folders.has(path)) folders.set(path, f.id);
+          else if (folders.get(path) !== f.id) {
+            // Two Drive folders with the same name: list both, so files in the second one don't
+            // look deleted. New files go to the first one found.
+            warnings.push(`Two Drive folders have the same path; GSync reads both: ${path}`);
+          }
+          if (!visited.has(f.id)) {
+            visited.add(f.id);
             queue.push([path, f.id]);
           }
         } else if (f.mimeType.startsWith("application/vnd.google-apps.")) {
           continue; // Google Docs/Sheets etc. can't be downloaded as files
         } else if (files.has(path)) {
           warnings.push(`Duplicate name in Drive, ignoring extra copy: ${path}`);
+          duplicates.set(path, [...(duplicates.get(path) ?? []), f]);
         } else {
           files.set(path, f);
         }
@@ -344,7 +436,7 @@ export class DriveClient {
         throw e;
       }
     }
-    return { files, folders, warnings };
+    return { files, folders, warnings, duplicates };
   }
 
   downloadChunks(file: RemoteFile, onProgress?: ByteProgress, chunkSize?: number): AsyncGenerator<ArrayBuffer> {
@@ -353,6 +445,68 @@ export class DriveClient {
 
   uploadChunks(size: number, chunks: BinarySource, target: UploadTarget, onProgress?: ByteProgress, chunkSize?: number): Promise<RemoteFile> {
     return uploadChunks((url, options) => this.req(url, options), size, chunks, target, onProgress, chunkSize);
+  }
+
+  /**
+   * Whether Drive's changes feed covers this folder: folders in My Drive owned by this account,
+   * and folders in a Shared Drive. Folders shared with you are listed in full every time.
+   */
+  async changesUsable(rootId: string): Promise<{ usable: boolean; driveId?: string }> {
+    const r = await this.req(`${API}/files/${encodeURIComponent(rootId)}?fields=driveId,ownedByMe`);
+    const f = r.json as { driveId?: string; ownedByMe?: boolean };
+    if (f.driveId) return { usable: true, driveId: f.driveId };
+    return { usable: f.ownedByMe === true };
+  }
+
+  /** The current position in Drive's changes feed. */
+  async startPageToken(driveId?: string): Promise<string> {
+    const params = new URLSearchParams({ supportsAllDrives: "true" });
+    if (driveId) params.set("driveId", driveId);
+    const r = await this.req(`${API}/changes/startPageToken?${params.toString()}`);
+    const token = (r.json as { startPageToken?: string }).startPageToken;
+    if (!token) throw new Error("Drive did not return a changes position; retry sync");
+    return token;
+  }
+
+  /** Every change since `token`, and the position to start from next time. */
+  async listChanges(token: string, driveId?: string): Promise<{ changes: DriveChange[]; newStartPageToken: string }> {
+    const changes: DriveChange[] = [];
+    let pageToken = token;
+    for (;;) {
+      const params = new URLSearchParams({
+        pageToken,
+        pageSize: "1000",
+        includeRemoved: "true",
+        supportsAllDrives: "true",
+        fields: `nextPageToken,newStartPageToken,changes(changeType,fileId,removed,file(${FIELDS},parents,trashed))`,
+      });
+      if (driveId) {
+        params.set("driveId", driveId);
+        params.set("includeItemsFromAllDrives", "true");
+      }
+      const r = await this.req(`${API}/changes?${params.toString()}`);
+      const body = r.json as { changes?: DriveChange[]; nextPageToken?: string; newStartPageToken?: string };
+      if (!Array.isArray(body?.changes)) throw new Error("Drive returned a changes page without changes; retry sync");
+      changes.push(...body.changes);
+      if (body.nextPageToken) { pageToken = body.nextPageToken; continue; }
+      if (!body.newStartPageToken) throw new Error("Drive's changes feed ended without a new position; retry sync");
+      return { changes, newStartPageToken: body.newStartPageToken };
+    }
+  }
+
+  /**
+   * Ask Drive about one file directly. Used before deleting a local note because a listing no
+   * longer shows it: a listing can miss a file, a direct answer says whether it's really gone.
+   */
+  async fileStatus(id: string): Promise<FileStatus> {
+    try {
+      const r = await this.req(`${API}/files/${encodeURIComponent(id)}?fields=id,trashed,parents`);
+      const f = r.json as { trashed?: boolean; parents?: string[] };
+      return { exists: true, trashed: f.trashed === true, parents: f.parents ?? [] };
+    } catch (e) {
+      if (e instanceof DriveApiError && e.status === 404) return { exists: false, trashed: false, parents: [] };
+      throw e;
+    }
   }
 
   async getFile(id: string): Promise<RemoteFile> {
