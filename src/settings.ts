@@ -384,7 +384,7 @@ export class GSyncSettingTab extends PluginSettingTab {
       .setDesc("Optional. One plugin folder name per line. When this has names, installed plugins syncs only these folders; leave it empty to sync every plugin.")
       .addTextArea((t) => {
         t.inputEl.rows = 4;
-        t.setPlaceholder("One per line, e.g. templater-obsidian").setValue(c.onlyPlugins).onChange(async (v) => {
+        t.setPlaceholder("One plugin folder name per line").setValue(c.onlyPlugins).onChange(async (v) => {
           c.onlyPlugins = v;
           await this.plugin.saveAll();
         });
